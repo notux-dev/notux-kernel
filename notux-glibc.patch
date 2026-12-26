@@ -1,0 +1,181 @@
+diff --git a/kernel/syscalls/dispatch.c b/kernel/syscalls/dispatch.c
+index 62c5f0c..20af4f2 100644
+--- a/kernel/syscalls/dispatch.c
++++ b/kernel/syscalls/dispatch.c
+@@ -1,7 +1,6 @@
+ #include "syscalls.h"
+ #include "syscall.h"
+ #include "process.h"
+-#include "uaccess.h"
+ static const syscall_fn_t sys_call_table[NR_SYSCALLS] = {
+     [NR_read] = sys_read, [NR_write] = sys_write, [NR_open] = sys_open,
+     [NR_close] = sys_close, [NR_lseek] = sys_lseek, [NR_dup] = sys_dup,
+@@ -87,9 +86,37 @@ static const syscall_fn_t sys_call_table[NR_SYSCALLS] = {
+     [NR_fchmodat] = sys_fchmodat, [NR_fchownat] = sys_fchownat, [NR_utimensat] = sys_utimensat,
+     [NR_futimesat] = sys_futimesat,
+     [NR_fchmod] = sys_fchmod, [NR_fchown] = sys_fchown, [NR_flock] = sys_fd_stub, [NR_fadvise64] = sys_fd_stub,
++    [188] = sys_xattr_unsupported, [189] = sys_xattr_unsupported, [190] = sys_xattr_unsupported,
++    [191] = sys_xattr_unsupported, [192] = sys_xattr_unsupported, [193] = sys_xattr_unsupported,
++    [194] = sys_xattr_unsupported, [195] = sys_xattr_unsupported, [196] = sys_xattr_unsupported,
++    [197] = sys_xattr_unsupported, [198] = sys_xattr_unsupported, [199] = sys_xattr_unsupported,
++    [132] = sys_utime,
++    [142] = sys_sched_setparam, [143] = sys_sched_getparam, [144] = sys_sched_setscheduler, [145] = sys_sched_getscheduler,
++    [146] = sys_sched_get_priority_max, [147] = sys_sched_get_priority_min, [148] = sys_sched_rr_get_interval,
++    [203] = sys_sched_setaffinity,
+ };
+ extern void xv6fs_bridge_use_cwd(void *ip);
+ extern void *xv6fs_ns_root;
++/* dirfd arguments are C ints. glibc leaves the upper 32 bits zero, so AT_FDCWD (-100) arrives as 0xFFFFFF9C
++ * and every relative openat/mkdirat/... failed with EBADF (musl sign-extends, which hid this). */
++static inline uint64_t sx32(uint64_t v) { return (uint64_t)(int64_t)(int32_t)v; }
++static void norm_dirfd(uint64_t nr, uint64_t *regs)
++{
++    switch (nr)
++    {
++    case 257: case 258: case 259: case 260: case 261: case 262: case 263: case 267: case 268: case 269:
++    case 280: case 322: case 332: case 437: case 439: case 452:
++        regs[9] = sx32(regs[9]);
++        break;
++    case 264: case 265: case 316:   /* renameat, linkat, renameat2: old and new dirfd */
++        regs[9] = sx32(regs[9]);
++        regs[11] = sx32(regs[11]);
++        break;
++    case 266:                       /* symlinkat: dirfd is the second argument */
++        regs[10] = sx32(regs[10]);
++        break;
++    }
++}
+ static uint64_t dispatch_inner(uint64_t *regs)
+ {
+     {
+@@ -98,6 +125,7 @@ static uint64_t dispatch_inner(uint64_t *regs)
+         xv6fs_bridge_use_cwd(cp_->sh->cwd ? cp_->sh->cwd : cp_->sh->root);
+     }
+     uint64_t nr = regs[14];
++    norm_dirfd(nr, regs);
+ #ifdef SYSCALL_TRACE
+     {
+         extern void serwrite(const char *);
+diff --git a/kernel/syscalls/sys_fsx.c b/kernel/syscalls/sys_fsx.c
+index 41415fc..ba9a0a4 100644
+--- a/kernel/syscalls/sys_fsx.c
++++ b/kernel/syscalls/sys_fsx.c
+@@ -452,6 +452,11 @@ uint64_t sys_fd_stub(uint64_t *regs)
+         RET(-EBADF);
+     RET(0);
+ }
++/* extended attributes are not supported: ls, cp and tar handle EOPNOTSUPP, but print "Function not implemented" for ENOSYS */
++uint64_t sys_xattr_unsupported(uint64_t *regs)
++{
++    RET(-95); /* EOPNOTSUPP */
++}
+ extern int namei_nofollow, namei_enotdir, namei_eacces;
+ static int apply_attr(struct inode *ip, int64_t mode, int64_t uid, int64_t gid, int64_t at, int64_t mt)
+ {
+@@ -538,6 +543,21 @@ static int64_t do_utimes(process_t *p, int64_t dirfd, uint64_t upath, uint64_t u
+     return attr_path(p, dirfd, upath, 0, -1, -1, -1, at, mt);
+ }
+ uint64_t sys_utimes(uint64_t *regs) { RET(do_utimes(get_current_process(), AT_FDCWD, regs[9], regs[10])); }
++/* utime(2): glibc 2.3 (etch) and apt use it to stamp downloaded files */
++uint64_t sys_utime(uint64_t *regs)
++{
++    process_t *p = get_current_process();
++    int64_t at = now_s(), mt = at;
++    if (regs[10])
++    {
++        int64_t ut[2];
++        if (copy_from_user(p, ut, regs[10], sizeof ut) < 0)
++            RET(-EFAULT);
++        at = ut[0];
++        mt = ut[1];
++    }
++    RET(attr_path(p, AT_FDCWD, regs[9], 0, -1, -1, -1, at, mt));
++}
+ uint64_t sys_futimesat(uint64_t *regs) { RET(do_utimes(get_current_process(), (int64_t)regs[9], regs[10], regs[11])); }
+ uint64_t sys_utimensat(uint64_t *regs)
+ {
+diff --git a/kernel/syscalls/sys_misc.c b/kernel/syscalls/sys_misc.c
+index 1305cc0..75ba845 100644
+--- a/kernel/syscalls/sys_misc.c
++++ b/kernel/syscalls/sys_misc.c
+@@ -272,6 +272,59 @@ uint64_t sys_sched_getaffinity(uint64_t *regs)
+         RET(-EFAULT);
+     RET(8);
+ }
++/* scheduling policy calls: notux has one class (SCHED_OTHER, priority 0); glibc's pthread_getschedparam() needs these to succeed
++ * (glib aborts at startup otherwise: iceweasel on etch) */
++uint64_t sys_sched_getscheduler(uint64_t *regs)
++{
++    RET(0);
++}
++uint64_t sys_sched_getparam(uint64_t *regs)
++{
++    int32_t prio = 0;
++    if (!regs[10] || copy_to_user(get_current_process(), regs[10], &prio, sizeof prio) < 0)
++        RET(-EINVAL);
++    RET(0);
++}
++uint64_t sys_sched_setscheduler(uint64_t *regs)
++{
++    int32_t prio = 0;
++    uint32_t policy = (uint32_t)regs[10];
++    if (!regs[11] || copy_from_user(get_current_process(), &prio, regs[11], sizeof prio) < 0)
++        RET(-EINVAL);
++    if (policy > 5 || policy == 4)
++        RET(-EINVAL);
++    if (policy == 1 || policy == 2 || policy == 6) /* FIFO, RR, DEADLINE: no real-time class here */
++        RET(-EPERM);
++    RET(prio == 0 ? 0 : -EINVAL);
++}
++uint64_t sys_sched_setparam(uint64_t *regs)
++{
++    int32_t prio = 0;
++    if (!regs[10] || copy_from_user(get_current_process(), &prio, regs[10], sizeof prio) < 0)
++        RET(-EINVAL);
++    RET(prio == 0 ? 0 : -EINVAL);
++}
++uint64_t sys_sched_get_priority_max(uint64_t *regs)
++{
++    uint32_t policy = (uint32_t)regs[9];
++    RET(policy == 1 || policy == 2 ? 99 : (policy == 0 || policy == 3 || policy == 5) ? 0 : -EINVAL);
++}
++uint64_t sys_sched_get_priority_min(uint64_t *regs)
++{
++    uint32_t policy = (uint32_t)regs[9];
++    RET(policy == 1 || policy == 2 ? 1 : (policy == 0 || policy == 3 || policy == 5) ? 0 : -EINVAL);
++}
++uint64_t sys_sched_rr_get_interval(uint64_t *regs)
++{
++    uint64_t ts[2] = {0, 100000000ULL};
++    if (!regs[10] || copy_to_user(get_current_process(), regs[10], ts, sizeof ts) < 0)
++        RET(-EFAULT);
++    RET(0);
++}
++uint64_t sys_sched_setaffinity(uint64_t *regs)
++{
++    RET(0); /* one CPU: accepted, nothing to pin */
++}
+ #define TICK_US (1000000ULL / 100)
+ static uint64_t us_to_ticks(uint64_t us) { return (us + TICK_US - 1) / TICK_US; }
+ uint64_t sys_alarm(uint64_t *regs)
+diff --git a/kernel/syscalls/syscalls.h b/kernel/syscalls/syscalls.h
+index 0772d2e..4b0728a 100644
+--- a/kernel/syscalls/syscalls.h
++++ b/kernel/syscalls/syscalls.h
+@@ -142,6 +142,16 @@ uint64_t sys_symlinkat(uint64_t *regs);
+ uint64_t sys_path_stub(uint64_t *regs);
+ uint64_t sys_pathat_stub(uint64_t *regs);
+ uint64_t sys_fd_stub(uint64_t *regs);
++uint64_t sys_xattr_unsupported(uint64_t *regs);
++uint64_t sys_utime(uint64_t *regs);
++uint64_t sys_sched_getscheduler(uint64_t *regs);
++uint64_t sys_sched_getparam(uint64_t *regs);
++uint64_t sys_sched_setscheduler(uint64_t *regs);
++uint64_t sys_sched_setparam(uint64_t *regs);
++uint64_t sys_sched_get_priority_max(uint64_t *regs);
++uint64_t sys_sched_get_priority_min(uint64_t *regs);
++uint64_t sys_sched_rr_get_interval(uint64_t *regs);
++uint64_t sys_sched_setaffinity(uint64_t *regs);
+ uint64_t sys_creat(uint64_t *regs);
+ uint64_t sys_clock_gettime(uint64_t *regs);
+ uint64_t sys_clock_getres(uint64_t *regs);

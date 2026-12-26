@@ -1,0 +1,1236 @@
+diff --git a/kernel/blk.c b/kernel/blk.c
+new file mode 100644
+index 0000000..c1260e7
+--- /dev/null
++++ b/kernel/blk.c
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: MIT
++ * Thin block layer: AHCI devices pass through, NVMe goes through bsdshim. */
++#include "blk.h"
++#include "serial.h"
++#ifdef NVME
++int nvme_blk_read(uint64_t lba, uint32_t count, void *buf);
++int nvme_blk_write(uint64_t lba, uint32_t count, const void *buf);
++uint32_t nvme_blk_size(void);
++static ahci_device_t nvme_dev;          /* only its address is used, as a tag */
++static uint8_t bounce[64 * 1024] __attribute__((aligned(4096)));
++static int nvme_rw(int write, uint64_t lba, uint32_t count, uint8_t *buf) {
++    while (count) {
++        uint32_t n = count < 128 ? count : 128;
++        if (write) {
++            for (uint32_t i = 0; i < n * 512; i++) bounce[i] = buf[i];
++            if (nvme_blk_write(lba, n, bounce)) return -1;
++        } else {
++            if (nvme_blk_read(lba, n, bounce)) return -1;
++            for (uint32_t i = 0; i < n * 512; i++) buf[i] = bounce[i];
++        }
++        lba += n; count -= n; buf += n * 512;
++    }
++    return 0;
++}
++#endif
++ahci_device_t *blk_root_device(int ahci_disks) {
++    if (ahci_disks > 0) return ahci_get_device(0);
++#ifdef NVME
++    if (nvme_blk_size() == 512) { serwrite("blk: root disk is nvme0\n"); return &nvme_dev; }
++    if (nvme_blk_size()) serwrite("blk: nvme0 sector size is not 512, not using it\n");
++#endif
++    return 0;
++}
++int blk_read(ahci_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
++#ifdef NVME
++    if (dev == &nvme_dev) return nvme_rw(0, lba, count, buf);
++#endif
++    return ahci_read_sectors(dev, lba, count, buf);
++}
++int blk_write(ahci_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
++#ifdef NVME
++    if (dev == &nvme_dev) return nvme_rw(1, lba, count, (uint8_t *)buf);
++#endif
++    return ahci_write_sectors(dev, lba, count, buf);
++}
+diff --git a/kernel/blk.h b/kernel/blk.h
+new file mode 100644
+index 0000000..eefb526
+--- /dev/null
++++ b/kernel/blk.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++#include "ahci/ahci.h"
++/* first usable disk: AHCI 0, else NVMe if compiled in */
++ahci_device_t *blk_root_device(int ahci_disks);
++int blk_read(ahci_device_t *dev, uint64_t lba, uint32_t count, void *buf);
++int blk_write(ahci_device_t *dev, uint64_t lba, uint32_t count, const void *buf);
+diff --git a/kernel/ext2/ext2.c b/kernel/ext2/ext2.c
+index 6a50c97..843ed20 100644
+--- a/kernel/ext2/ext2.c
++++ b/kernel/ext2/ext2.c
+@@ -1,3 +1,4 @@
++#include "blk.h"
+ #include "../Xjail/xv6/types.h"
+ #include "../Xjail/xv6/defs.h"
+ #include "../Xjail/xv6/param.h"
+@@ -74,7 +75,7 @@ static const uint8_t *getblk(uint32_t blk)
+             return cache_[i].data;
+     int s = victim_; victim_ = (victim_ + 1) % NCACHE;
+     cache_[s].valid = 0;
+-    if (ahci_read_sectors(dev_, base_lba_ + (uint64_t)blk * (bsize_ / 512), bsize_ / 512, cache_[s].data) != 0)
++    if (blk_read(dev_, base_lba_ + (uint64_t)blk * (bsize_ / 512), bsize_ / 512, cache_[s].data) != 0)
+         return 0;
+     cache_[s].blk = blk; cache_[s].valid = 1;
+     return cache_[s].data;
+@@ -93,11 +94,11 @@ int ext2_mount(ahci_device_t *dev)
+ {
+     uint8_t raw[1024];
+     dev_ = dev; mounted_ = 0; base_lba_ = 0;
+-    if (ahci_read_sectors(dev, 2, 2, raw) != 0) return -1;
++    if (blk_read(dev, 2, 2, raw) != 0) return -1;
+     memmove(&sb_, raw, sizeof(sb_));
+     if (sb_.magic != E2_MAGIC) {
+         uint8_t mbr[512];
+-        if (ahci_read_sectors(dev, 0, 1, mbr) != 0 || mbr[510] != 0x55 || mbr[511] != 0xAA) return -1;
++        if (blk_read(dev, 0, 1, mbr) != 0 || mbr[510] != 0x55 || mbr[511] != 0xAA) return -1;
+         uint64_t start = 0;
+         for (int i = 0; i < 4 && !start; i++) {
+             const uint8_t *e = mbr + 446 + 16 * i;
+@@ -106,7 +107,7 @@ int ext2_mount(ahci_device_t *dev)
+         }
+         if (!start) return -1;
+         base_lba_ = start;
+-        if (ahci_read_sectors(dev, base_lba_ + 2, 2, raw) != 0) { base_lba_ = 0; return -1; }
++        if (blk_read(dev, base_lba_ + 2, 2, raw) != 0) { base_lba_ = 0; return -1; }
+         memmove(&sb_, raw, sizeof(sb_));
+         if (sb_.magic != E2_MAGIC) { base_lba_ = 0; return -1; }
+         serwrite("ext2: root filesystem in the first Linux partition of disk 0\n");
+@@ -254,7 +255,7 @@ static int flushblk(uint32_t blk)
+ {
+     for (int i = 0; i < NCACHE; i++)
+         if (cache_[i].valid && cache_[i].blk == blk)
+-            return ahci_write_sectors(dev_, base_lba_ + (uint64_t)blk * (bsize_ / 512), bsize_ / 512, cache_[i].data);
++            return blk_write(dev_, base_lba_ + (uint64_t)blk * (bsize_ / 512), bsize_ / 512, cache_[i].data);
+     return -1;
+ }
+ static uint8_t *getblk_w(uint32_t blk) { return (uint8_t *)getblk(blk); }
+@@ -273,7 +274,7 @@ static int sb_put(void)
+     uint8_t *raw = sb_raw_;
+     memmove(raw + 12, &sb_.free_blocks, 4);
+     memmove(raw + 16, &sb_.free_inodes, 4);
+-    return ahci_write_sectors(dev_, base_lba_ + 2, 2, raw);
++    return blk_write(dev_, base_lba_ + 2, 2, raw);
+ }
+ static int gd_get(uint32_t g, struct e2_gd *gd)
+ {
+diff --git a/kernel/onion.c b/kernel/onion.c
+index fd2218c..9d4bbbe 100644
+--- a/kernel/onion.c
++++ b/kernel/onion.c
+@@ -17,6 +17,7 @@ extern void tty_init(void);
+ #include "paging.h"
+ #include "vmm.h"
+ #include "ahci/ahci.h"
++#include "blk.h"
+ #include "panic.h"
+ #include "logo.h"
+ #include "gfx.h"
+@@ -522,21 +523,22 @@ void kernel(uint64_t magic, uint64_t mb_info_addr) {
+     igpu_pci_init();
+     kprint("64-bit Kernel\n", 0x00000000);
+     net_init();
++#ifdef LXSHIM
++    { extern void shim_init(void); shim_init(); }
++#endif
+     ps2mouse_init();
+     kbdev_init();
+     int disks = ahci_init();
+     serwrite("AHCI: devices found = ");
+     serwrite_hex32((uint32_t)disks);
+     serwrite("\n");
+-    if (disks <= 0) {
+-        kprint("AHCI: No SATA disks found!\n", 0x00FF0000);
+-        serwrite("AHCI: No SATA disks found!\n");
++    ahci_device_t *disk = blk_root_device(disks);
++    if (!disk) {
++        kprint("No disks found!\n", 0x00FF0000);
++        serwrite("No disks found!\n");
+     } else {
+-        kprint("AHCI: Disk found, mounting xv6fs...\n", 0x00000000);
+-        serwrite("AHCI: Disk found, mounting xv6fs...\n");
+-        ahci_device_t *disk = ahci_get_device(0);
+-        if (disk) {
+-            int xr = xv6fs_full_init(disk);
++        {
++            int xr = disks > 0 ? xv6fs_full_init(disk) : -1;
+             if (xr < 0 && ext2_mount(disk) == 0) {
+                 ext2_set_root_mode(1);
+                 serwrite("ext2: root filesystem on disk 0\n");
+diff --git a/kernel/shim/bsd/core.c b/kernel/shim/bsd/core.c
+new file mode 100644
+index 0000000..2f00e8c
+--- /dev/null
++++ b/kernel/shim/bsd/core.c
+@@ -0,0 +1,108 @@
++/* SPDX-License-Identifier: MIT
++ * OpenBSD branch: runtime for bsdshim.h */
++#include <bsdshim.h>
++#include "serial.h"
++#include "pmm.h"
++
++void *bsd_memset(void *d, int c, size_t n) { u_char *p = d; while (n--) *p++ = c; return d; }
++void *bsd_memcpy(void *d, const void *s, size_t n) { u_char *p = d; const u_char *q = s; while (n--) *p++ = *q++; return d; }
++size_t bsd_strlcpy(char *d, const char *s, size_t n) {
++    size_t i = 0;
++    for (; s[i]; i++) if (i + 1 < n) d[i] = s[i];
++    if (n) d[i < n ? i : n - 1] = 0;
++    return i;
++}
++
++/* %s %d %u %x with optional l/ll; enough for driver messages */
++void bsd_printf(const char *f, ...) {
++    __builtin_va_list ap; __builtin_va_start(ap, f);
++    for (; *f; f++) {
++        if (*f != '%') { serputc(*f); continue; }
++        int l = 0; f++;
++        while ((*f >= '0' && *f <= '9') || *f == '#') f++;
++        while (*f == 'l' || *f == 'z') { l++; f++; }
++        if (*f == 's') { serwrite(__builtin_va_arg(ap, const char *)); continue; }
++        if (*f == '%') { serputc('%'); continue; }
++        u_int64_t v; int base = *f == 'x' ? 16 : 10;
++        if (*f == 'd') {
++            long long s = l ? __builtin_va_arg(ap, long long) : __builtin_va_arg(ap, int);
++            if (s < 0) { serputc('-'); s = -s; }
++            v = s;
++        } else v = l ? __builtin_va_arg(ap, u_int64_t) : __builtin_va_arg(ap, u_int);
++        char b[24]; int i = 0;
++        do { b[i++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
++        while (i) serputc(b[--i]);
++    }
++    __builtin_va_end(ap);
++}
++void bsd_panic(const char *msg) {
++    serwrite("bsdshim: panic: "); serwrite(msg); serwrite("\n");
++    for (;;) asm volatile("cli; hlt");
++}
++void delay(int usec) {
++    while (usec-- > 0) asm volatile("outb %%al, $0x80" :: "a"(0));
++}
++int copyout(const void *k, void *u, size_t n) { (void)k; (void)u; (void)n; return EFAULT; }
++
++/* page-granular heap; first 16 bytes hold the page count */
++void *bsd_malloc(size_t n, int flags) {
++    u_int32_t pages = (n + 16 + 4095) / 4096;
++    u_char *p = pmm_alloc_contig(pages);
++    if (!p) { if (flags & M_CANFAIL) return NULL; bsd_panic("out of memory"); }
++    bsd_memset(p, 0, (size_t)pages * 4096);
++    *(u_int32_t *)p = pages;
++    return p + 16;
++}
++void bsd_free(void *v) {
++    if (!v) return;
++    u_char *p = (u_char *)v - 16;
++    pmm_free_contig(p, *(u_int32_t *)p);
++}
++
++int bus_dmamap_create(bus_dma_tag_t t, bus_size_t size, int nsegs, bus_size_t maxsegsz,
++                      bus_size_t boundary, int flags, bus_dmamap_t *out) {
++    (void)t; (void)size; (void)flags;
++    bus_dmamap_t m = bsd_malloc(sizeof *m + nsegs * sizeof(bus_dma_segment_t), M_CANFAIL);
++    if (!m) return ENOMEM;
++    m->dm_maxsegs = nsegs; m->dm_maxsegsz = maxsegsz; m->dm_boundary = boundary;
++    *out = m; return 0;
++}
++void bus_dmamap_destroy(bus_dma_tag_t t, bus_dmamap_t m) { (void)t; bsd_free(m); }
++int bus_dmamap_load(bus_dma_tag_t t, bus_dmamap_t m, void *buf, bus_size_t len, void *p, int flags) {
++    (void)t; (void)p; (void)flags;
++    bus_addr_t a = (bus_addr_t)buf; bus_size_t left = len; int n = 0;
++    while (left) {
++        if (n == m->dm_maxsegs) return EINVAL;
++        bus_size_t c = MIN(left, m->dm_maxsegsz);
++        if (m->dm_boundary) c = MIN(c, m->dm_boundary - (a & (m->dm_boundary - 1)));
++        m->dm_segs[n].ds_addr = a; m->dm_segs[n].ds_len = c;
++        a += c; left -= c; n++;
++    }
++    m->dm_nsegs = n; m->dm_mapsize = len; return 0;
++}
++void bus_dmamap_unload(bus_dma_tag_t t, bus_dmamap_t m) { (void)t; m->dm_nsegs = 0; m->dm_mapsize = 0; }
++int bus_dmamem_alloc(bus_dma_tag_t t, bus_size_t size, bus_size_t align, bus_size_t boundary,
++                     bus_dma_segment_t *segs, int nsegs, int *rsegs, int flags) {
++    (void)t; (void)boundary; (void)nsegs; (void)flags;
++    if (align > 4096) return EINVAL;
++    void *p = pmm_alloc_contig((size + 4095) / 4096);
++    if (!p) return ENOMEM;
++    bsd_memset(p, 0, (size + 4095) & ~4095ul);
++    segs->ds_addr = (bus_addr_t)p; segs->ds_len = size; *rsegs = 1; return 0;
++}
++void bus_dmamem_free(bus_dma_tag_t t, bus_dma_segment_t *s, int n) {
++    (void)t; (void)n; pmm_free_contig((void *)s->ds_addr, (s->ds_len + 4095) / 4096);
++}
++int bus_dmamem_map(bus_dma_tag_t t, bus_dma_segment_t *s, int n, size_t size, caddr_t *kva, int flags) {
++    (void)t; (void)n; (void)size; (void)flags; *kva = (caddr_t)s->ds_addr; return 0;
++}
++
++#define X(n) void bsd_attach_##n(void);
++BSD_DRIVER_LIST
++#undef X
++void bsd_shim_init(void) {
++    serwrite("bsdshim: enabled\n");
++#define X(n) bsd_attach_##n();
++    BSD_DRIVER_LIST
++#undef X
++}
+diff --git a/kernel/shim/bsd/drivers/nvme.mk b/kernel/shim/bsd/drivers/nvme.mk
+new file mode 100644
+index 0000000..2268bbc
+--- /dev/null
++++ b/kernel/shim/bsd/drivers/nvme.mk
+@@ -0,0 +1,3 @@
++# NVMe, from OpenBSD. Paths: src is relative to OPENBSD_SRC (the sys/ directory), glue to kernel/shim/bsd.
++bsd_src_nvme = dev/ic/nvme.c
++bsd_glue_nvme = glue/nvme.c
+diff --git a/kernel/shim/bsd/glue/nvme.c b/kernel/shim/bsd/glue/nvme.c
+new file mode 100644
+index 0000000..e9fd9df
+--- /dev/null
++++ b/kernel/shim/bsd/glue/nvme.c
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: MIT
++ * PCI attach + a tiny polled block API on top of OpenBSD's nvme(4).
++ * Buffers must be identity-mapped kernel memory, 4-byte aligned. */
++#include <bsdshim.h>
++#include <dev/ic/nvmereg.h>
++#include <dev/ic/nvmevar.h>
++#include <dev/ic/nvmeio.h>
++
++static struct nvme_softc sc;
++static struct scsibus_softc bus;
++static const struct scsi_adapter *ad;
++static struct scsi_iopool *pool;
++static struct scsi_link disk;
++static u_int64_t nblocks;
++static u_int32_t bsize;
++
++/* the slice of the SCSI midlayer that nvme.c needs */
++struct device *config_found(struct device *p, void *aux, int (*print)(void *, const char *)) {
++    (void)p; (void)print;
++    struct scsibus_attach_args *saa = aux;
++    ad = saa->saa_adapter; pool = saa->saa_pool; bus.sb_adapter_softc = saa->saa_adapter_softc;
++    return (struct device *)&bus;
++}
++int scsiprint(void *a, const char *b) { (void)a; (void)b; return 0; }
++void scsi_iopool_init(struct scsi_iopool *p, void *c, void *(*g)(void *), void (*u)(void *, void *)) {
++    p->cookie = c; p->get = g; p->put = u;
++}
++void *scsi_io_get(struct scsi_iopool *p, int f) { (void)f; return p->get(p->cookie); }
++void scsi_io_put(struct scsi_iopool *p, void *io) { p->put(p->cookie, io); }
++void scsi_done(struct scsi_xfer *xs) { xs->done = 1; }
++void minphys(struct buf *b) { (void)b; }
++void scsi_strvis(u_char *d, u_char *s, int len) {
++    while (len && (s[len - 1] == ' ' || !s[len - 1])) len--;
++    while (len--) *d++ = *s++;
++    *d = 0;
++}
++void scsi_copy_internal_data(struct scsi_xfer *xs, void *d, size_t n) {
++    memcpy(xs->data, d, MIN(n, (size_t)xs->datalen));
++}
++void scsi_cmd_rw_decode(struct scsi_generic *c, u_int64_t *lba, u_int32_t *n) {
++    u_int64_t l = 0; u_int32_t k = 0;
++    for (int i = 1; i < 9; i++) l = l << 8 | c->bytes[i];
++    for (int i = 9; i < 13; i++) k = k << 8 | c->bytes[i];
++    *lba = l; *n = k;
++}
++
++static int run(u_int8_t op, int flags, u_int64_t lba, u_int32_t n, void *data, int len) {
++    struct scsi_xfer xs;
++    memset(&xs, 0, sizeof xs);
++    xs.sc_link = &disk; xs.flags = flags | SCSI_POLL | SCSI_NOSLEEP;
++    xs.data = data; xs.datalen = len; xs.timeout = 10000;
++    xs.cmd.opcode = op; xs.cmdlen = 16;
++    _lto8b(lba, &xs.cmd.bytes[1]); _lto4b(n, &xs.cmd.bytes[9]);
++    xs.io = scsi_io_get(pool, 0);
++    if (!xs.io) return -1;
++    /* on a poll timeout nvme.c calls done() with the old status: make that read as failure */
++    ((struct nvme_ccb *)xs.io)->ccb_cqe_flags = 0xfffe;
++    xs.error = XS_DRIVER_STUFFUP;
++    ad->scsi_cmd(&xs);
++    if (!xs.done)
++        bsd_panic("nvme request did not finish; its DMA may still be running");
++    scsi_io_put(pool, xs.io);
++    return xs.error == XS_NOERROR ? 0 : -1;
++}
++static int rw(int write, u_int64_t lba, u_int32_t count, void *buf) {
++    if (!bsize || lba > nblocks || count > nblocks - lba || ((u_int64_t)buf & 3)) return -1;
++    u_int32_t max = (sc.sc_mdts - sc.sc_mps) / bsize;
++    for (u_char *p = buf; count;) {
++        u_int32_t n = MIN(count, max);
++        if (run(write ? WRITE_16 : READ_16, write ? SCSI_DATA_OUT : SCSI_DATA_IN, lba, n, p, n * bsize))
++            return -1;
++        lba += n; count -= n; p += (size_t)n * bsize;
++    }
++    return 0;
++}
++int nvme_blk_read(u_int64_t lba, u_int32_t count, void *buf) { return rw(0, lba, count, buf); }
++int nvme_blk_write(u_int64_t lba, u_int32_t count, const void *buf) { return rw(1, lba, count, (void *)buf); }
++int nvme_blk_flush(void) { return bsize ? run(SYNCHRONIZE_CACHE, 0, 0, 0, NULL, 0) : -1; }
++u_int64_t nvme_blk_count(void) { return nblocks; }
++u_int32_t nvme_blk_size(void) { return bsize; }
++
++#ifdef NVME_TEST
++static u_char buf[256 * 1024] __aligned(4096);
++static void selftest(void) {
++#if NVME_TEST == 1
++    static const u_int32_t sizes[] = { 1, 7, 8, 9, 16, 61, 128, 300 };
++    u_int64_t h = 0xcbf29ce484222325ull, lba = 0; int k = 0;
++    while (lba < nblocks) {
++        u_int32_t n = MIN(sizes[k % 8], nblocks - lba);
++        u_char *p = buf + (k & 1) * 512;   /* every other read is not page aligned */
++        if (nvme_blk_read(lba, n, p)) { printf("nvmetest: READ FAILED at %llu\n", lba); return; }
++        for (u_int32_t i = 0; i < n * bsize; i++) h = (h ^ p[i]) * 0x100000001b3ull;
++        lba += n; k++;
++    }
++    printf("nvmetest: read %llu sectors in %d requests, fnv1a %llx\n", lba, k, h);
++    printf("nvmetest: out of range read %s\n", nvme_blk_read(nblocks, 1, buf) ? "refused" : "ACCEPTED");
++#else
++    for (u_int32_t i = 0; i < 300 * 512; i++) buf[i] = i * 7 + i / 512;
++    if (nvme_blk_write(4096, 300, buf)) { printf("nvmetest: WRITE FAILED\n"); return; }
++    if (nvme_blk_flush()) { printf("nvmetest: FLUSH FAILED\n"); return; }
++    printf("nvmetest: wrote 300 sectors at 4096, flushed\n");
++#endif
++}
++#endif
++
++static void outl(u_int16_t port, u_int32_t v) { asm volatile("outl %0, %1" :: "a"(v), "Nd"(port)); }
++static u_int32_t inl(u_int16_t port) { u_int32_t v; asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
++static u_int32_t rd(u_int32_t a, int off) { outl(0xCF8, a | off); return inl(0xCFC); }
++
++void bsd_attach_nvme(void) {
++    for (u_int32_t i = 0; i < 65536; i++) {          /* every bus/slot/function */
++        u_int32_t a = 0x80000000u | i << 8;
++        if ((rd(a, 0) & 0xffff) == 0xffff || rd(a, 8) >> 8 != 0x010802) continue;
++        u_int32_t lo = rd(a, 0x10), hi = (lo & 6) == 4 ? rd(a, 0x14) : 0;
++        if (hi || !(lo & ~0xfu)) { printf("nvme0: BAR unset or above 4G, not supported yet\n"); return; }
++        u_int32_t cmd = rd(a, 4) & 0xffff;
++        outl(0xCF8, a | 4);
++        outl(0xCFC, cmd | 0x406);                   /* memory, bus master, INTx off: we poll */
++        bsd_strlcpy(sc.sc_dev.dv_xname, "nvme0", sizeof sc.sc_dev.dv_xname);
++        sc.sc_ioh = lo & ~0xfu; sc.sc_ios = 0x4000;
++        printf("nvme0 at pci: ");
++        if (nvme_attach(&sc) || !ad) { printf("nvme0: attach failed\n"); return; }
++        disk.bus = &bus; disk.target = 1;
++        if (ad->dev_probe(&disk)) { printf("nvme0: no namespace 1\n"); return; }
++        struct scsi_read_cap_data_16 cap;
++        if (run(READ_CAPACITY_16, SCSI_DATA_IN, 0, 0, &cap, sizeof cap)) { printf("nvme0: capacity failed\n"); return; }
++        u_int64_t last = 0; u_int32_t bs = 0;
++        for (int j = 0; j < 8; j++) last = last << 8 | cap.addr[j];
++        for (int j = 0; j < 4; j++) bs = bs << 8 | cap.length[j];
++        if (bs != 512 && bs != 4096) { printf("nvme0: odd sector size %u\n", bs); return; }
++        nblocks = last + 1; bsize = bs;
++        printf("nvme0: ns1, %llu sectors x %u bytes\n", nblocks, bsize);
++#ifdef NVME_TEST
++        selftest();
++#endif
++        return;
++    }
++    printf("bsdshim: no nvme controller found\n");
++}
+diff --git a/kernel/shim/bsd/include/bio.h b/kernel/shim/bsd/include/bio.h
+new file mode 100644
+index 0000000..76a45e1
+--- /dev/null
++++ b/kernel/shim/bsd/include/bio.h
+@@ -0,0 +1 @@
++#define NBIO 0
+diff --git a/kernel/shim/bsd/include/bsdshim.h b/kernel/shim/bsd/include/bsdshim.h
+new file mode 100644
+index 0000000..5af4102
+--- /dev/null
++++ b/kernel/shim/bsd/include/bsdshim.h
+@@ -0,0 +1,209 @@
++/* SPDX-License-Identifier: MIT
++ * bsdshim: source-level shim for building OpenBSD drivers into notux.
++ * Polled, single CPU, identity-mapped kernel memory. */
++#pragma once
++#include "stdint.h"
++typedef unsigned long size_t;
++typedef uint8_t u_int8_t; typedef uint16_t u_int16_t; typedef uint32_t u_int32_t; typedef uint64_t u_int64_t;
++typedef unsigned int u_int; typedef unsigned long u_long; typedef unsigned char u_char;
++typedef char *caddr_t;
++#define NULL ((void *)0)
++#define SMALL_KERNEL
++#define ENXIO 6
++#define ENOMEM 12
++#define EFAULT 14
++#define EINVAL 22
++#define ENOTTY 25
++#define PAGE_SHIFT 12
++#define PAGE_SIZE 4096
++#define MAXPHYS (64 * 1024)
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#define ISSET(v, f) ((v) & (f))
++#define SET(v, f) ((v) |= (f))
++#define CLR(v, f) ((v) &= ~(f))
++#define __packed __attribute__((packed))
++#define __aligned(n) __attribute__((aligned(n)))
++#define nitems(a) (sizeof(a) / sizeof((a)[0]))
++#define _IOWR(g, n, t) (0xc0000000u | ((sizeof(t) & 0x1fff) << 16) | ((g) << 8) | (n))
++
++void bsd_printf(const char *fmt, ...);
++void bsd_panic(const char *msg);
++#define printf bsd_printf
++#define panic bsd_panic
++#define KASSERT(x) do { if (!(x)) bsd_panic("KASSERT(" #x ")"); } while (0)
++void *bsd_malloc(size_t n, int flags);
++void bsd_free(void *p);
++#define M_DEVBUF 0
++#define M_WAITOK 1
++#define M_ZERO 2
++#define M_CANFAIL 4
++#define malloc(n, t, f) bsd_malloc((n), (f))
++#define mallocarray(c, n, t, f) bsd_malloc((size_t)(c) * (n), (f))
++#define free(p, t, n) bsd_free(p)
++void *bsd_memset(void *d, int c, size_t n);
++void *bsd_memcpy(void *d, const void *s, size_t n);
++size_t bsd_strlcpy(char *d, const char *s, size_t n);
++#define memset bsd_memset
++#define memcpy bsd_memcpy
++#define strlcpy bsd_strlcpy
++static inline int ffs(int v) { return __builtin_ffs(v); }
++void delay(int usec);
++int copyout(const void *k, void *u, size_t n);
++
++#define htolem16(p, v) (*(u_int16_t *)(p) = (v))
++#define htolem32(p, v) (*(u_int32_t *)(p) = (v))
++#define htolem64(p, v) (*(u_int64_t *)(p) = (v))
++#define lemtoh16(p) (*(const u_int16_t *)(p))
++#define lemtoh32(p) (*(const u_int32_t *)(p))
++#define lemtoh64(p) (*(const u_int64_t *)(p))
++#define letoh16(v) (v)
++#define letoh32(v) (v)
++#define letoh64(v) (v)
++#define htole16(v) (v)
++#define htole32(v) (v)
++#define htole64(v) (v)
++#define membar_consumer() asm volatile("lfence" ::: "memory")
++#define membar_producer() asm volatile("sfence" ::: "memory")
++
++#define IPL_BIO 0
++struct mutex { int held; };
++struct rwlock { int held; };
++#define mtx_init(m, ipl) ((m)->held = 0)
++#define mtx_enter(m) ((m)->held = 1)
++#define mtx_enter_try(m) ((m)->held ? 0 : ((m)->held = 1))
++#define mtx_leave(m) ((m)->held = 0)
++#define rw_init(l, n) ((l)->held = 0)
++#define rw_enter_write(l) ((l)->held = 1)
++#define rw_exit_write(l) ((l)->held = 0)
++
++#define SIMPLEQ_HEAD(name, type) struct name { struct type *sqh_first; struct type **sqh_last; }
++#define SIMPLEQ_ENTRY(type) struct { struct type *sqe_next; }
++#define SIMPLEQ_INIT(h) do { (h)->sqh_first = NULL; (h)->sqh_last = &(h)->sqh_first; } while (0)
++#define SIMPLEQ_FIRST(h) ((h)->sqh_first)
++#define SIMPLEQ_INSERT_TAIL(h, e, f) do { (e)->f.sqe_next = NULL; *(h)->sqh_last = (e); (h)->sqh_last = &(e)->f.sqe_next; } while (0)
++#define SIMPLEQ_REMOVE_HEAD(h, f) do { if (((h)->sqh_first = (h)->sqh_first->f.sqe_next) == NULL) (h)->sqh_last = &(h)->sqh_first; } while (0)
++#define SIMPLEQ_FOREACH_SAFE(v, h, f, t) for ((v) = (h)->sqh_first; (v) && ((t) = (v)->f.sqe_next, 1); (v) = (t))
++
++struct buf { u_long b_bcount; };
++struct bio { void *bio_cookie; };
++#define SIMPLEQ_INSERT_HEAD(h, e, f) do { if (((e)->f.sqe_next = (h)->sqh_first) == NULL) (h)->sqh_last = &(e)->f.sqe_next; (h)->sqh_first = (e); } while (0)
++/* autoconf */
++struct device { char dv_xname[16]; int dv_unit; };
++#define DV_DULL 0
++struct cfdriver { void **cd_devs; char *cd_name; int cd_class; };
++#define DVACT_POWERDOWN 1
++#define DVACT_RESUME 2
++static inline int config_activate_children(struct device *d, int a) { (void)d; (void)a; return 0; }
++struct device *config_found(struct device *parent, void *aux, int (*print)(void *, const char *));
++
++/* sensors: types only, SMALL_KERNEL compiles the code out */
++struct ksensordev { char xname[16]; };
++struct ksensor { int type, status; char desc[32]; };
++
++/* bus_space */
++typedef int bus_space_tag_t;
++typedef u_int64_t bus_space_handle_t, bus_addr_t, bus_size_t;
++static inline u_int32_t bus_space_read_4(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o)
++{ (void)t; return *(volatile u_int32_t *)(h + o); }
++static inline void bus_space_write_4(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, u_int32_t v)
++{ (void)t; *(volatile u_int32_t *)(h + o) = v; }
++#define BUS_SPACE_BARRIER_READ 1
++#define BUS_SPACE_BARRIER_WRITE 2
++#define bus_space_barrier(t, h, o, l, f) asm volatile("mfence" ::: "memory")
++
++/* bus_dma: physical == virtual */
++typedef int bus_dma_tag_t;
++typedef struct { bus_addr_t ds_addr; bus_size_t ds_len; } bus_dma_segment_t;
++struct bus_dmamap { int dm_maxsegs; bus_size_t dm_maxsegsz, dm_boundary, dm_mapsize; int dm_nsegs; bus_dma_segment_t dm_segs[]; };
++typedef struct bus_dmamap *bus_dmamap_t;
++#define BUS_DMA_WAITOK 0
++#define BUS_DMA_NOWAIT 1
++#define BUS_DMA_ALLOCNOW 2
++#define BUS_DMA_ZERO 4
++#define BUS_DMA_64BIT 8
++#define BUS_DMASYNC_PREREAD 1
++#define BUS_DMASYNC_POSTREAD 2
++#define BUS_DMASYNC_PREWRITE 4
++#define BUS_DMASYNC_POSTWRITE 8
++int bus_dmamap_create(bus_dma_tag_t, bus_size_t, int, bus_size_t, bus_size_t, int, bus_dmamap_t *);
++void bus_dmamap_destroy(bus_dma_tag_t, bus_dmamap_t);
++int bus_dmamap_load(bus_dma_tag_t, bus_dmamap_t, void *, bus_size_t, void *, int);
++void bus_dmamap_unload(bus_dma_tag_t, bus_dmamap_t);
++#define bus_dmamap_sync(t, m, o, l, f) asm volatile("mfence" ::: "memory")
++int bus_dmamem_alloc(bus_dma_tag_t, bus_size_t, bus_size_t, bus_size_t, bus_dma_segment_t *, int, int *, int);
++void bus_dmamem_free(bus_dma_tag_t, bus_dma_segment_t *, int);
++int bus_dmamem_map(bus_dma_tag_t, bus_dma_segment_t *, int, size_t, caddr_t *, int);
++#define bus_dmamem_unmap(t, k, s) ((void)0)
++
++/* scsi */
++#define TEST_UNIT_READY 0x00
++#define READ_COMMAND 0x08
++#define WRITE_COMMAND 0x0a
++#define INQUIRY 0x12
++#define START_STOP 0x1b
++#define PREVENT_ALLOW 0x1e
++#define READ_CAPACITY 0x25
++#define READ_10 0x28
++#define WRITE_10 0x2a
++#define SYNCHRONIZE_CACHE 0x35
++#define READ_16 0x88
++#define WRITE_16 0x8a
++#define READ_CAPACITY_16 0x9e
++#define READ_12 0xa8
++#define WRITE_12 0xaa
++struct scsi_generic { u_int8_t opcode; u_int8_t bytes[15]; };
++struct scsi_inquiry { u_int8_t opcode, flags, pagecode, length[2], control; };
++#define SI_EVPD 0x01
++struct scsi_inquiry_data {
++    u_int8_t device, dev_qual2, version, response_format, additional_length, byte5, byte6, flags;
++    char vendor[8], product[16], revision[4]; u_int8_t extra[220];
++};
++#define T_DIRECT 0
++#define SCSI_REV_SPC4 6
++#define SID_SCSI2_RESPONSE 2
++#define SID_SCSI2_ALEN 31
++#define SID_CmdQue 2
++struct scsi_read_capacity { u_int8_t bytes[10]; };
++struct scsi_read_capacity_16 { u_int8_t bytes[16]; };
++struct scsi_read_cap_data { u_int8_t addr[4], length[4]; };
++struct scsi_read_cap_data_16 { u_int8_t addr[8], length[4], p_type_prot, logical_per_phys, lowest_aligned[2], reserved[16]; };
++#define READ_CAP_16_TPE 0x8000
++static inline void _lto2b(u_int32_t v, u_int8_t *b) { b[0] = v >> 8; b[1] = v; }
++static inline void _lto4b(u_int32_t v, u_int8_t *b) { b[0] = v >> 24; b[1] = v >> 16; b[2] = v >> 8; b[3] = v; }
++static inline void _lto8b(u_int64_t v, u_int8_t *b) { _lto4b(v >> 32, b); _lto4b(v, b + 4); }
++struct scsi_link; struct scsi_xfer;
++struct scsi_iopool { void *cookie; void *(*get)(void *); void (*put)(void *, void *); };
++void scsi_iopool_init(struct scsi_iopool *, void *, void *(*)(void *), void (*)(void *, void *));
++void *scsi_io_get(struct scsi_iopool *, int);
++void scsi_io_put(struct scsi_iopool *, void *);
++struct scsi_adapter {
++    void (*scsi_cmd)(struct scsi_xfer *);
++    void (*dev_minphys)(struct buf *, struct scsi_link *);
++    int (*dev_probe)(struct scsi_link *);
++    void (*dev_free)(struct scsi_link *);
++    int (*ioctl)(struct scsi_link *, u_long, caddr_t, int);
++};
++struct scsibus_softc { void *sb_adapter_softc; };
++struct scsi_link { struct scsibus_softc *bus; u_int16_t target; };
++struct scsibus_attach_args {
++    const struct scsi_adapter *saa_adapter; void *saa_adapter_softc;
++    int saa_adapter_buswidth, saa_luns, saa_adapter_target, saa_openings;
++    struct scsi_iopool *saa_pool; int saa_quirks, saa_flags; u_int64_t saa_wwpn, saa_wwnn;
++};
++struct scsi_xfer {
++    struct scsi_link *sc_link; void *io; struct scsi_generic cmd; int cmdlen, flags;
++    void *data; int datalen; u_int timeout; int error, status, resid; int done;
++};
++#define SCSI_NOSLEEP 0x1
++#define SCSI_POLL 0x2
++#define SCSI_DATA_IN 0x4
++#define SCSI_DATA_OUT 0x8
++#define SCSI_OK 0
++#define XS_NOERROR 0
++#define XS_DRIVER_STUFFUP 2
++void scsi_done(struct scsi_xfer *);
++int scsiprint(void *, const char *);
++void scsi_strvis(u_char *, u_char *, int);
++void scsi_copy_internal_data(struct scsi_xfer *, void *, size_t);
++void scsi_cmd_rw_decode(struct scsi_generic *, u_int64_t *, u_int32_t *);
++void minphys(struct buf *);
+diff --git a/kernel/shim/bsd/include/dev/biovar.h b/kernel/shim/bsd/include/dev/biovar.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/dev/biovar.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/machine/bus.h b/kernel/shim/bsd/include/machine/bus.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/machine/bus.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/scsi/scsi_all.h b/kernel/shim/bsd/include/scsi/scsi_all.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/scsi/scsi_all.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/scsi/scsi_disk.h b/kernel/shim/bsd/include/scsi/scsi_disk.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/scsi/scsi_disk.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/scsi/scsiconf.h b/kernel/shim/bsd/include/scsi/scsiconf.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/scsi/scsiconf.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/scsi/sdvar.h b/kernel/shim/bsd/include/scsi/sdvar.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/scsi/sdvar.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/atomic.h b/kernel/shim/bsd/include/sys/atomic.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/atomic.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/buf.h b/kernel/shim/bsd/include/sys/buf.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/buf.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/device.h b/kernel/shim/bsd/include/sys/device.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/device.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/disk.h b/kernel/shim/bsd/include/sys/disk.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/disk.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/ioccom.h b/kernel/shim/bsd/include/sys/ioccom.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/ioccom.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/ioctl.h b/kernel/shim/bsd/include/sys/ioctl.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/ioctl.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/kernel.h b/kernel/shim/bsd/include/sys/kernel.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/kernel.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/malloc.h b/kernel/shim/bsd/include/sys/malloc.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/malloc.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/mutex.h b/kernel/shim/bsd/include/sys/mutex.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/mutex.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/param.h b/kernel/shim/bsd/include/sys/param.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/param.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/pool.h b/kernel/shim/bsd/include/sys/pool.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/pool.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/queue.h b/kernel/shim/bsd/include/sys/queue.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/queue.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/sensors.h b/kernel/shim/bsd/include/sys/sensors.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/sensors.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/bsd/include/sys/systm.h b/kernel/shim/bsd/include/sys/systm.h
+new file mode 100644
+index 0000000..5a5937e
+--- /dev/null
++++ b/kernel/shim/bsd/include/sys/systm.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <bsdshim.h>
+diff --git a/kernel/shim/gnu/core.c b/kernel/shim/gnu/core.c
+new file mode 100644
+index 0000000..3e8c9fc
+--- /dev/null
++++ b/kernel/shim/gnu/core.c
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: MIT */
++#include <linux/lxshim.h>
++#include "serial.h"
++#include "pmm.h"
++
++#define X(n) extern struct pci_driver *const lx_drv_##n;
++GNU_DRIVER_LIST
++#undef X
++#define X(n) &lx_drv_##n,
++static struct pci_driver *const *drivers[] = { GNU_DRIVER_LIST NULL };
++#undef X
++static struct watchdog_device *wdt;
++
++void lx_log(const char *level, const char *fmt) { serwrite("lxshim: "); serwrite(level); serwrite(fmt); }
++
++void *devm_kzalloc(struct device *d, size_t n, int gfp) {
++    (void)d; (void)gfp;
++    if (n > 4096) return NULL;
++    u8 *p = pmm_alloc_page();
++    if (p) for (int i = 0; i < 4096; i++) p[i] = 0;
++    return p;
++}
++
++static void outl_(u16 port, u32 v) { asm volatile("outl %0, %1" :: "a"(v), "Nd"(port)); }
++static u32 inl_(u16 port) { u32 v; asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
++static void outb_(u16 port, u8 v) { asm volatile("outb %0, %1" :: "a"(v), "Nd"(port)); }
++static u8 inb_(u16 port) { u8 v; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
++
++static void sel(struct pci_dev *p, int off) {
++    outl_(0xCF8, 0x80000000u | (p->bus << 16) | (p->slot << 11) | (p->func << 8) | (off & 0xFC));
++}
++static u32 cfg32(struct pci_dev *p, int off) { sel(p, off); return inl_(0xCFC); }
++int pci_read_config_byte(struct pci_dev *p, int off, u8 *v) { sel(p, off); *v = inb_(0xCFC + (off & 3)); return 0; }
++int pci_write_config_byte(struct pci_dev *p, int off, u8 v) { sel(p, off); outb_(0xCFC + (off & 3), v); return 0; }
++int pci_write_config_word(struct pci_dev *p, int off, u16 v) {
++    sel(p, off); asm volatile("outw %0, %1" :: "a"(v), "Nd"((u16)(0xCFC + (off & 2)))); return 0;
++}
++int pci_enable_device(struct pci_dev *p) {
++    u8 c; pci_read_config_byte(p, 4, &c); return pci_write_config_byte(p, 4, c | 7);
++}
++void pci_disable_device(struct pci_dev *p) { (void)p; }
++void *pci_ioremap_bar(struct pci_dev *p, int bar) {
++    u32 b = cfg32(p, 0x10 + 4 * bar);
++    if (!b || (b & 1)) return NULL;
++    if ((b & 6) == 4 && cfg32(p, 0x14 + 4 * bar)) return NULL; /* above 4G: TODO */
++    return (void *)(u64)(b & ~0xFu);
++}
++
++int watchdog_register_device(struct watchdog_device *w) { wdt = w; return 0; }
++void watchdog_unregister_device(struct watchdog_device *w) { if (wdt == w) wdt = NULL; }
++
++#ifdef LX_SELFTEST
++static void sleep_1s(void) {            /* PIT channel 2, works with IRQs off */
++    for (int i = 0; i < 20; i++) {      /* 20 x 50 ms */
++        outb_(0x61, (inb_(0x61) & ~2) | 1);
++        outb_(0x43, 0xB0);
++        outb_(0x42, 59659 & 0xFF); outb_(0x42, 59659 >> 8);
++        u8 g = inb_(0x61); outb_(0x61, g & ~1); outb_(0x61, g | 1);
++        while (!(inb_(0x61) & 0x20)) { }
++    }
++}
++static void selftest(void) {
++    if (!wdt) { serwrite("selftest: no watchdog registered\n"); return; }
++    wdt->ops->set_timeout(wdt, 4);
++    wdt->ops->start(wdt);
++    serwrite("selftest: armed, timeout 4s\n");
++#if LX_SELFTEST == 1
++    for (int i = 0; i < 12; i++) { sleep_1s(); wdt->ops->ping(wdt); serwrite("selftest: pet\n"); }
++    if (wdt->ops->stop(wdt) == 0) serwrite("selftest: survived 12s, disarmed, booting on\n");
++#else
++    serwrite("selftest: not petting it. goodbye\n");
++    for (int i = 1; i <= 15; i++) { sleep_1s(); serwrite("selftest: still alive...\n"); }
++    serwrite("selftest: FAIL, nobody killed us\n");
++#endif
++}
++#endif
++
++void gnu_shim_init(void) {
++    for (int slot = 0; slot < 32; slot++) {
++        static struct pci_dev p;
++        struct pci_dev t = { .slot = slot };
++        u32 id = cfg32(&t, 0);
++        if ((id & 0xFFFF) == 0xFFFF) continue;
++        t.vendor = id; t.device = id >> 16;
++        for (unsigned d = 0; drivers[d]; d++)
++            for (const struct pci_device_id *e = (*drivers[d])->id_table; e->vendor; e++)
++                if (e->vendor == t.vendor && e->device == t.device && !wdt) {
++                    p = t;
++                    serwrite("lxshim: match, probing "); serwrite((*drivers[d])->name); serwrite("\n");
++                    (*drivers[d])->probe(&p, e);
++                }
++    }
++#ifdef LX_SELFTEST
++    selftest();
++#endif
++}
+diff --git a/kernel/shim/gnu/drivers/i6300esb.mk b/kernel/shim/gnu/drivers/i6300esb.mk
+new file mode 100644
+index 0000000..0a983e9
+--- /dev/null
++++ b/kernel/shim/gnu/drivers/i6300esb.mk
+@@ -0,0 +1,2 @@
++# Intel 6300ESB watchdog. Path is relative to LINUX_SRC.
++gnu_src_i6300esb = drivers/watchdog/i6300esb.c
+diff --git a/kernel/shim/gnu/include/linux/fs.h b/kernel/shim/gnu/include/linux/fs.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/fs.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/io.h b/kernel/shim/gnu/include/linux/io.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/io.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/ioport.h b/kernel/shim/gnu/include/linux/ioport.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/ioport.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/kernel.h b/kernel/shim/gnu/include/linux/kernel.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/kernel.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/lxshim.h b/kernel/shim/gnu/include/linux/lxshim.h
+new file mode 100644
+index 0000000..2636a7b
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/lxshim.h
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: MIT
++ * lxshim: source-level shim for building Linux drivers into notux.
++ * Written for notux; no code copied from Linux. */
++#pragma once
++#include "stdint.h"
++typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
++typedef unsigned long size_t;
++typedef _Bool bool;
++#define true 1
++#define false 0
++#define NULL ((void *)0)
++#define __iomem
++#define ENOMEM 12
++#define ENODEV 19
++#define GFP_KERNEL 0
++#define THIS_MODULE NULL
++#define offsetof(t, m) __builtin_offsetof(t, m)
++#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
++#define test_bit(n, p) ((int)((*(p) >> (n)) & 1UL))
++#define __LX_STR(x) #x
++#define __MODULE_STRING(x) __LX_STR(x)
++#define module_param(...)
++#define MODULE_PARM_DESC(...)
++#define MODULE_DEVICE_TABLE(...)
++#define MODULE_AUTHOR(x)
++#define MODULE_DESCRIPTION(x)
++#define MODULE_LICENSE(x)
++
++/* MMIO: notux identity-maps the low 4 GiB */
++static inline u16 readw(const void *a) { return *(const volatile u16 *)a; }
++static inline u32 readl(const void *a) { return *(const volatile u32 *)a; }
++static inline void writew(u16 v, void *a) { *(volatile u16 *)a = v; }
++static inline void writel(u32 v, void *a) { *(volatile u32 *)a = v; }
++static inline void iounmap(void *a) { (void)a; }
++
++struct device { void *drvdata; };
++static inline void dev_set_drvdata(struct device *d, void *p) { d->drvdata = p; }
++static inline void *dev_get_drvdata(struct device *d) { return d->drvdata; }
++void *devm_kzalloc(struct device *d, size_t n, int gfp);
++void lx_log(const char *level, const char *fmt);
++/* TODO: real format strings; arguments are dropped for now */
++#define dev_info(d, fmt, ...) lx_log("info: ", fmt)
++#define dev_warn(d, fmt, ...) lx_log("warn: ", fmt)
++#define dev_err(d, fmt, ...)  lx_log("err: ", fmt)
++
++/* PCI */
++struct pci_dev { struct device dev; u8 bus, slot, func; u16 vendor, device; };
++struct pci_device_id { u32 vendor, device; };
++#define PCI_DEVICE(v, d) .vendor = (v), .device = (d)
++#define PCI_VENDOR_ID_INTEL 0x8086
++#define PCI_DEVICE_ID_INTEL_ESB_9 0x25ab
++struct pci_driver {
++    const char *name;
++    const struct pci_device_id *id_table;
++    int (*probe)(struct pci_dev *, const struct pci_device_id *);
++    void (*remove)(struct pci_dev *);
++};
++#define module_pci_driver(x) struct pci_driver *const LX_DRIVER_SYM = &x;
++int pci_enable_device(struct pci_dev *p);
++void pci_disable_device(struct pci_dev *p);
++static inline int pci_request_region(struct pci_dev *p, int b, const char *n) { (void)p; (void)b; (void)n; return 0; }
++static inline void pci_release_region(struct pci_dev *p, int b) { (void)p; (void)b; }
++void *pci_ioremap_bar(struct pci_dev *p, int bar);
++int pci_read_config_byte(struct pci_dev *p, int off, u8 *v);
++int pci_write_config_byte(struct pci_dev *p, int off, u8 v);
++int pci_write_config_word(struct pci_dev *p, int off, u16 v);
++
++/* watchdog class */
++#define WATCHDOG_NOWAYOUT 0
++#define WDOG_NO_WAY_OUT 3
++#define WDIOF_CARDRESET     0x0020
++#define WDIOF_SETTIMEOUT    0x0080
++#define WDIOF_MAGICCLOSE    0x0100
++#define WDIOF_KEEPALIVEPING 0x8000
++struct watchdog_device;
++struct watchdog_info { u32 options; u32 firmware_version; u8 identity[32]; };
++struct watchdog_ops {
++    void *owner;
++    int (*start)(struct watchdog_device *);
++    int (*stop)(struct watchdog_device *);
++    int (*ping)(struct watchdog_device *);
++    int (*set_timeout)(struct watchdog_device *, unsigned int);
++};
++struct watchdog_device {
++    const struct watchdog_info *info; const struct watchdog_ops *ops;
++    unsigned int bootstatus, timeout, min_timeout, max_timeout;
++    unsigned long status;
++};
++static inline int watchdog_init_timeout(struct watchdog_device *w, unsigned t, struct device *d)
++{ (void)d; if (t >= w->min_timeout && t <= w->max_timeout) w->timeout = t; return 0; }
++static inline void watchdog_set_nowayout(struct watchdog_device *w, bool on)
++{ if (on) w->status |= 1UL << WDOG_NO_WAY_OUT; }
++static inline void watchdog_stop_on_reboot(struct watchdog_device *w) { (void)w; }
++static inline void watchdog_stop_on_unregister(struct watchdog_device *w) { (void)w; }
++int watchdog_register_device(struct watchdog_device *w);
++void watchdog_unregister_device(struct watchdog_device *w);
+diff --git a/kernel/shim/gnu/include/linux/miscdevice.h b/kernel/shim/gnu/include/linux/miscdevice.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/miscdevice.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/mm.h b/kernel/shim/gnu/include/linux/mm.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/mm.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/module.h b/kernel/shim/gnu/include/linux/module.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/module.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/pci.h b/kernel/shim/gnu/include/linux/pci.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/pci.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/types.h b/kernel/shim/gnu/include/linux/types.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/types.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/uaccess.h b/kernel/shim/gnu/include/linux/uaccess.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/uaccess.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/gnu/include/linux/watchdog.h b/kernel/shim/gnu/include/linux/watchdog.h
+new file mode 100644
+index 0000000..bf1fbce
+--- /dev/null
++++ b/kernel/shim/gnu/include/linux/watchdog.h
+@@ -0,0 +1,2 @@
++#pragma once
++#include <linux/lxshim.h>
+diff --git a/kernel/shim/shim.c b/kernel/shim/shim.c
+new file mode 100644
+index 0000000..5e7dd2b
+--- /dev/null
++++ b/kernel/shim/shim.c
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: MIT */
++void gnu_shim_init(void);
++void bsd_shim_init(void);
++void shim_init(void) {
++#ifdef GNUSHIM
++    gnu_shim_init();
++#endif
++#ifdef BSDSHIM
++    bsd_shim_init();
++#endif
++}
+diff --git a/kernel/shim/shim.mk b/kernel/shim/shim.mk
+new file mode 100644
+index 0000000..f5df187
+--- /dev/null
++++ b/kernel/shim/shim.mk
+@@ -0,0 +1,84 @@
++# LXSHIM=1   allow shims at all
++# GNUSHIM=1  Linux branch    GNU_DRIVERS="i6300esb ..."  LINUX_SRC=/path/to/linux
++# BSDSHIM=1  OpenBSD branch  BSD_DRIVERS="..."           OPENBSD_SRC=/path/to/sys
++# NVME_TEST=1 read whole disk + print hash, NVME_TEST=2 WRITES to the disk. QEMU only.
++# New driver = new file kernel/shim/<gnu|bsd>/drivers/<name>.mk
++# Linux drivers are GPL: a notux.bin that includes them is a GPL binary.
++SHIM_DIR = kernel/shim
++SHIM_B = $(BUILD)/$(SHIM_DIR)
++
++ifneq ($(filter clean,$(MAKECMDGOALS)),clean)
++ifneq ($(GNUSHIM)$(BSDSHIM),)
++ifneq ($(LXSHIM),1)
++$(error GNUSHIM/BSDSHIM need LXSHIM=1)
++endif
++endif
++ifneq ($(GNU_DRIVERS),)
++ifneq ($(GNUSHIM),1)
++$(error GNU_DRIVERS needs GNUSHIM=1)
++endif
++endif
++ifneq ($(BSD_DRIVERS),)
++ifneq ($(BSDSHIM),1)
++$(error BSD_DRIVERS needs BSDSHIM=1)
++endif
++endif
++$(foreach d,$(GNU_DRIVERS),$(if $(wildcard $(SHIM_DIR)/gnu/drivers/$(d).mk),,$(error no GNU driver '$(d)')))
++$(foreach d,$(BSD_DRIVERS),$(if $(wildcard $(SHIM_DIR)/bsd/drivers/$(d).mk),,$(error no BSD driver '$(d)')))
++
++# rebuild everything when the shim selection changes
++SHIM_CFG := $(LXSHIM)|$(GNUSHIM)|$(BSDSHIM)|$(GNU_DRIVERS)|$(BSD_DRIVERS)|$(LINUX_SRC)|$(OPENBSD_SRC)|$(SELFTEST)|$(NVME_TEST)
++$(shell mkdir -p $(BUILD); [ "$$(cat $(BUILD)/.shimcfg 2>/dev/null)" = '$(SHIM_CFG)' ] || printf '%s\n' '$(SHIM_CFG)' > $(BUILD)/.shimcfg)
++
++ifeq ($(LXSHIM),1)
++CFLAGS += -DLXSHIM
++SHIM_OBJ = $(SHIM_B)/shim.o
++
++ifeq ($(GNUSHIM),1)
++CFLAGS += -DGNUSHIM
++include $(patsubst %,$(SHIM_DIR)/gnu/drivers/%.mk,$(GNU_DRIVERS))
++GNU_CFLAGS = $(CFLAGS) -I$(SHIM_DIR)/gnu/include
++SHIM_OBJ += $(SHIM_B)/gnu/core.o $(patsubst %,$(SHIM_B)/gnu/drv/%.o,$(GNU_DRIVERS))
++
++$(SHIM_B)/gnu/core.o: $(SHIM_DIR)/gnu/core.c $(SHIM_DIR)/gnu/include/linux/lxshim.h $(BUILD)/.shimcfg
++	mkdir -p $(dir $@)
++	$(CC) $(GNU_CFLAGS) '-DGNU_DRIVER_LIST=$(foreach d,$(GNU_DRIVERS),X($(d)))' $(if $(SELFTEST),-DLX_SELFTEST=$(SELFTEST)) -c $< -o $@
++
++define gnu_driver_rule
++$(SHIM_B)/gnu/drv/$(1).o: $$(LINUX_SRC)/$$(gnu_src_$(1)) $(SHIM_DIR)/gnu/include/linux/lxshim.h $(BUILD)/.shimcfg
++	mkdir -p $$(dir $$@)
++	$$(CC) $$(GNU_CFLAGS) -DLX_DRIVER_SYM=lx_drv_$(1) -c $$< -o $$@
++endef
++$(foreach d,$(GNU_DRIVERS),$(eval $(call gnu_driver_rule,$(d))))
++endif
++
++ifeq ($(BSDSHIM),1)
++CFLAGS += -DBSDSHIM
++include $(patsubst %,$(SHIM_DIR)/bsd/drivers/%.mk,$(BSD_DRIVERS))
++ifneq ($(filter nvme,$(BSD_DRIVERS)),)
++CFLAGS += -DNVME
++endif
++BSD_CFLAGS = $(CFLAGS) -I$(SHIM_DIR)/bsd/include $(if $(OPENBSD_SRC),-I$(OPENBSD_SRC))
++SHIM_OBJ += $(SHIM_B)/bsd/core.o $(foreach d,$(BSD_DRIVERS),$(SHIM_B)/bsd/drv/$(d).o $(SHIM_B)/bsd/glue/$(d).o)
++
++$(SHIM_B)/bsd/core.o: $(SHIM_DIR)/bsd/core.c $(SHIM_DIR)/bsd/include/bsdshim.h $(BUILD)/.shimcfg
++	mkdir -p $(dir $@)
++	$(CC) $(BSD_CFLAGS) '-DBSD_DRIVER_LIST=$(foreach d,$(BSD_DRIVERS),X($(d)))' -c $< -o $@
++
++define bsd_driver_rule
++$(SHIM_B)/bsd/drv/$(1).o: $$(OPENBSD_SRC)/$$(bsd_src_$(1)) $(SHIM_DIR)/bsd/include/bsdshim.h $(BUILD)/.shimcfg
++	mkdir -p $$(dir $$@)
++	$$(CC) $$(BSD_CFLAGS) -c $$< -o $$@
++$(SHIM_B)/bsd/glue/$(1).o: $(SHIM_DIR)/bsd/$$(bsd_glue_$(1)) $(SHIM_DIR)/bsd/include/bsdshim.h $(BUILD)/.shimcfg
++	mkdir -p $$(dir $$@)
++	$$(CC) $$(BSD_CFLAGS) $$(if $$(NVME_TEST),-DNVME_TEST=$$(NVME_TEST)) -c $$< -o $$@
++endef
++$(foreach d,$(BSD_DRIVERS),$(eval $(call bsd_driver_rule,$(d))))
++endif
++endif
++
++OBJ += $(SHIM_OBJ)
++$(COBJ): $(BUILD)/.shimcfg
++$(SHIM_B)/shim.o: $(BUILD)/.shimcfg
++notux.bin: $(SHIM_OBJ) $(BUILD)/.shimcfg
++endif
+diff --git a/makefile b/makefile
+index 81740a6..bd458e4 100644
+--- a/makefile
++++ b/makefile
+@@ -58,6 +58,8 @@ OBJ = $(COBJ) $(ASMOBJ)
+ 
+ all: notux.bin
+ 
++include kernel/shim/shim.mk
++
+ notux.bin: $(OBJ) linker.ld
+ 	$(LD) $(LDFLAGS) -o $@ $(OBJ)
+ 

@@ -1,0 +1,53 @@
+diff --git a/kernel/syscalls/sys_fsx.c b/kernel/syscalls/sys_fsx.c
+index dcbc399..41415fc 100644
+--- a/kernel/syscalls/sys_fsx.c
++++ b/kernel/syscalls/sys_fsx.c
+@@ -347,12 +347,35 @@ static int64_t fill_statfs(process_t *p, uint64_t ubuf, struct inode *ip)
+     s.f_frsize = bsize;
+     return copy_to_user(p, ubuf, &s, sizeof s) < 0 ? -EFAULT : 0;
+ }
++/* /dev/pts is virtual here; old glibc (2.3, getpt) statfs()es it and gives up unless it is devpts */
++#define DEVPTS_SUPER_MAGIC 0x1cd1
++static int64_t fill_devpts_statfs(process_t *p, uint64_t ubuf)
++{
++    struct kstatfs s;
++    uint8_t *z = (uint8_t *)&s;
++    for (unsigned i = 0; i < sizeof s; i++)
++        z[i] = 0;
++    s.f_type = DEVPTS_SUPER_MAGIC;
++    s.f_bsize = s.f_frsize = 4096;
++    s.f_namelen = 255;
++    return copy_to_user(p, ubuf, &s, sizeof s) < 0 ? -EFAULT : 0;
++}
++static int is_devpts_path(const char *path)
++{
++    const char *pre = "/dev/pts";
++    int i = 0;
++    while (pre[i] && path[i] == pre[i])
++        i++;
++    return !pre[i] && (path[i] == 0 || path[i] == '/');
++}
+ uint64_t sys_statfs(uint64_t *regs)
+ {
+     process_t *p = get_current_process();
+     char path[PATH_MAX];
+     if (strncpy_from_user(p, path, regs[9], PATH_MAX) < 0)
+         RET(-EFAULT);
++    if (is_devpts_path(path))
++        RET(fill_devpts_statfs(p, regs[10]));
+     struct inode *ip = namei(path);
+     if (!ip)
+         RET(-ENOENT);
+@@ -363,8 +386,11 @@ uint64_t sys_statfs(uint64_t *regs)
+ uint64_t sys_fstatfs(uint64_t *regs)
+ {
+     process_t *p = get_current_process();
+-    if (!fd_get(p, (int64_t)regs[9]))
++    struct kfile *kf = fd_get(p, (int64_t)regs[9]);
++    if (!kf)
+         RET(-EBADF);
++    if (kf->type == FT_PTM)
++        RET(fill_devpts_statfs(p, regs[10]));
+     RET(fill_statfs(p, regs[10], fd_inode_of(p, (int64_t)regs[9])));
+ }
+ uint64_t sys_fchdir(uint64_t *regs)

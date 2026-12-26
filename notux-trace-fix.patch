@@ -1,0 +1,12 @@
+diff --git a/kernel/syscalls/dispatch.c b/kernel/syscalls/dispatch.c
+index 8cc0d3f..62c5f0c 100644
+--- a/kernel/syscalls/dispatch.c
++++ b/kernel/syscalls/dispatch.c
+@@ -1,6 +1,7 @@
+ #include "syscalls.h"
+ #include "syscall.h"
+ #include "process.h"
++#include "uaccess.h"
+ static const syscall_fn_t sys_call_table[NR_SYSCALLS] = {
+     [NR_read] = sys_read, [NR_write] = sys_write, [NR_open] = sys_open,
+     [NR_close] = sys_close, [NR_lseek] = sys_lseek, [NR_dup] = sys_dup,

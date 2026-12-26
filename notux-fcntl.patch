@@ -1,0 +1,31 @@
+diff --git a/kernel/syscalls/sys_file.c b/kernel/syscalls/sys_file.c
+index b056a4a..39c30c0 100644
+--- a/kernel/syscalls/sys_file.c
++++ b/kernel/syscalls/sys_file.c
+@@ -651,6 +651,26 @@ uint64_t sys_fcntl(uint64_t *regs)
+         f->flags = (f->flags & ~(KO_APPEND | O_NONBLOCK)) |
+                    (int)(arg & (KO_APPEND | O_NONBLOCK));
+         RET(0);
++    /* record locks (apt, dpkg): advisory and never contended here, like the flock() stub; GETLK reports "unlocked" */
++    case 5:  /* F_GETLK */
++    case 36: /* F_OFD_GETLK */
++    {
++        int16_t unlck = 2; /* F_UNLCK, struct flock.l_type */
++        if (copy_to_user(p, arg, &unlck, sizeof unlck) < 0)
++            RET(-EFAULT);
++        RET(0);
++    }
++    case 6:  /* F_SETLK */
++    case 7:  /* F_SETLKW */
++    case 37: /* F_OFD_SETLK */
++    case 38: /* F_OFD_SETLKW */
++        RET(0);
++    /* F_SETPIPE_SZ / F_GETPIPE_SZ: bash sizes here-documents by this; the pipe buffer is one page */
++    case 1031:
++    case 1032:
++        if (f->type == FT_PIPE_R || f->type == FT_PIPE_W)
++            RET(4096);
++        RET(-EBADF);
+     default:
+         RET(-EINVAL);
+     }

@@ -1,0 +1,108 @@
+diff --git a/kernel/blk.c b/kernel/blk.c
+index c1260e7..7fcbab8 100644
+--- a/kernel/blk.c
++++ b/kernel/blk.c
+@@ -23,7 +23,21 @@ static int nvme_rw(int write, uint64_t lba, uint32_t count, uint8_t *buf) {
+     return 0;
+ }
+ #endif
++/* live ISO: GRUB loads the root filesystem image as the second multiboot module, we use it as a RAM disk */
++static uint64_t ram_base, ram_size;
++static ahci_device_t ram_dev;           /* only its address is used, as a tag */
++void blk_set_ramdisk(uint64_t base, uint64_t size) { ram_base = base; ram_size = size; }
++int blk_is_ram(ahci_device_t *dev) { return dev == &ram_dev; }
++static int ram_rw(int write, uint64_t lba, uint32_t count, uint8_t *buf) {
++    uint64_t off = lba * 512, len = (uint64_t)count * 512;
++    if (off + len > ram_size || off + len < off) return -1;
++    uint8_t *p = (uint8_t *)(ram_base + off);
++    if (write) for (uint64_t i = 0; i < len; i++) p[i] = buf[i];
++    else       for (uint64_t i = 0; i < len; i++) buf[i] = p[i];
++    return 0;
++}
+ ahci_device_t *blk_root_device(int ahci_disks) {
++    if (ram_size) { serwrite("blk: root disk is the ramdisk module\n"); return &ram_dev; }
+     if (ahci_disks > 0) return ahci_get_device(0);
+ #ifdef NVME
+     if (nvme_blk_size() == 512) { serwrite("blk: root disk is nvme0\n"); return &nvme_dev; }
+@@ -32,12 +46,14 @@ ahci_device_t *blk_root_device(int ahci_disks) {
+     return 0;
+ }
+ int blk_read(ahci_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
++    if (dev == &ram_dev) return ram_rw(0, lba, count, buf);
+ #ifdef NVME
+     if (dev == &nvme_dev) return nvme_rw(0, lba, count, buf);
+ #endif
+     return ahci_read_sectors(dev, lba, count, buf);
+ }
+ int blk_write(ahci_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
++    if (dev == &ram_dev) return ram_rw(1, lba, count, (uint8_t *)buf);
+ #ifdef NVME
+     if (dev == &nvme_dev) return nvme_rw(1, lba, count, (uint8_t *)buf);
+ #endif
+diff --git a/kernel/blk.h b/kernel/blk.h
+index eefb526..b0ac9d7 100644
+--- a/kernel/blk.h
++++ b/kernel/blk.h
+@@ -5,3 +5,6 @@
+ ahci_device_t *blk_root_device(int ahci_disks);
+ int blk_read(ahci_device_t *dev, uint64_t lba, uint32_t count, void *buf);
+ int blk_write(ahci_device_t *dev, uint64_t lba, uint32_t count, const void *buf);
++/* RAM disk backed by a boot module (live ISO) */
++void blk_set_ramdisk(uint64_t base, uint64_t size);
++int blk_is_ram(ahci_device_t *dev);
+diff --git a/kernel/onion.c b/kernel/onion.c
+index 9d4bbbe..ded8098 100644
+--- a/kernel/onion.c
++++ b/kernel/onion.c
+@@ -413,6 +413,28 @@ void kernel(uint64_t magic, uint64_t mb_info_addr) {
+         if (avail[i].end > ram_top)
+             ram_top = avail[i].end;
+     pmm_low_user_end = ram_top >= (1ULL << 30) ? 0x4000000ULL : 0x1000000ULL;
++    /* GRUB loads a big module right after the kernel, i.e. inside [4 MiB, pmm_low_user_end) where user programs are loaded.
++     * Move the root image (module 1) up, just above that area, before anything else uses the memory. */
++    if (mods && mods_count >= 2) {
++        uint64_t s = mods[1].mod_start, e = mods[1].mod_end;
++        if (e > s && s < pmm_low_user_end && e > 0x400000) {
++            uint64_t len = e - s, dst = pmm_low_user_end;
++            int fits = 0;
++            for (int i = 0; i < navail; i++)
++                if (dst >= avail[i].start && dst + len <= avail[i].end && dst + len <= 0xFFFFFFFFULL)
++                    fits = 1;
++            if (!fits)
++                panic("root image does not fit above the user area; boot with more RAM");
++            serwrite("moving root image to ");
++            serwrite_hex64(dst);
++            serwrite("\n");
++            uint64_t *src8 = (uint64_t *)s, *dst8 = (uint64_t *)dst;
++            for (uint64_t n = (len + 7) / 8; n > 0; n--)
++                dst8[n - 1] = src8[n - 1];
++            mods[1].mod_start = (uint32_t)dst;
++            mods[1].mod_end = (uint32_t)(dst + len);
++        }
++    }
+     keep[nkeep++] = (pmm_range_t){0x400000, pmm_low_user_end};
+     if (mods && mods_count > 0) {
+         keep[nkeep++] = (pmm_range_t){(uint64_t)mods, (uint64_t)mods + mods_count * sizeof(multiboot_mod_list_t)};
+@@ -532,13 +554,21 @@ void kernel(uint64_t magic, uint64_t mb_info_addr) {
+     serwrite("AHCI: devices found = ");
+     serwrite_hex32((uint32_t)disks);
+     serwrite("\n");
++    if (mods && mods_count >= 2 && mods[1].mod_end > mods[1].mod_start) {
++        serwrite("root image module: ");
++        serwrite_hex64(mods[1].mod_start);
++        serwrite(" - ");
++        serwrite_hex64(mods[1].mod_end);
++        serwrite("\n");
++        blk_set_ramdisk(mods[1].mod_start, (uint64_t)mods[1].mod_end - mods[1].mod_start);
++    }
+     ahci_device_t *disk = blk_root_device(disks);
+     if (!disk) {
+         kprint("No disks found!\n", 0x00FF0000);
+         serwrite("No disks found!\n");
+     } else {
+         {
+-            int xr = disks > 0 ? xv6fs_full_init(disk) : -1;
++            int xr = (disks > 0 && !blk_is_ram(disk)) ? xv6fs_full_init(disk) : -1;
+             if (xr < 0 && ext2_mount(disk) == 0) {
+                 ext2_set_root_mode(1);
+                 serwrite("ext2: root filesystem on disk 0\n");

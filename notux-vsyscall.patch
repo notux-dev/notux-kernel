@@ -1,0 +1,53 @@
+diff --git a/kernel/isrc.c b/kernel/isrc.c
+index 6a6ab1d..0ab6352 100644
+--- a/kernel/isrc.c
++++ b/kernel/isrc.c
+@@ -9,6 +9,39 @@ void timer_interrupt_handler(void) {
+ }
+ #include "process.h"
+ #include "vmm.h"
++#include "syscalls.h"
++#include "uaccess.h"
++/* Old glibc (Debian etch era) calls time()/gettimeofday()/getcpu() through the fixed vsyscall page at
++ * 0xffffffffff600000. Like Linux's vsyscall=emulate: the fetch faults, we run the syscall here, then
++ * "return" to the caller using the return address on its stack. Frame layout: see isr_common. */
++static int vsyscall_emulate(uint64_t *rsp)
++{
++    uint64_t rip = rsp[17];
++    if ((rip & ~0xFFFULL) != 0xFFFFFFFFFF600000ULL)
++        return 0;
++    process_t *cur = get_current_process();
++    uint64_t ret;
++    if (!cur || copy_from_user(cur, &ret, rsp[20], 8) < 0)
++        return 0;
++    switch (rip & 0xFFF)
++    {
++    case 0x000: sys_gettimeofday(rsp); break;             /* gettimeofday(tv=rdi, tz=rsi) */
++    case 0x400: sys_time(rsp); break;                     /* time(t=rdi) */
++    case 0x800:                                           /* getcpu(cpu=rdi, node=rsi): always CPU 0 */
++    {
++        uint32_t z = 0;
++        if ((rsp[9] && copy_to_user(cur, rsp[9], &z, 4) < 0) || (rsp[10] && copy_to_user(cur, rsp[10], &z, 4) < 0))
++            rsp[14] = (uint64_t)-14;                      /* -EFAULT */
++        else
++            rsp[14] = 0;
++        break;
++    }
++    default: return 0;
++    }
++    rsp[17] = ret;
++    rsp[20] += 8;
++    return 1;
++}
+ static void hexw(uint64_t v)
+ {
+     char b[17];
+@@ -36,6 +69,8 @@ void isr_handler(uint64_t *rsp) {
+             vmm_lazy_fault(cur->pml4, cr2 & ~0xFFFULL, (rsp[16] & 2) != 0) > 0)
+             return;
+     }
++    if (vec == 14 && (rsp[18] & 3) == 3 && vsyscall_emulate(rsp))
++        return;
+     if (vec < 32 && (rsp[18] & 3) == 3)
+     {
+         int sig = 11;

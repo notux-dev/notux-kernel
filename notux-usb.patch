@@ -1,0 +1,1261 @@
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/ktime.c k/kernel/ktime.c
+--- base/notux-kernel/kernel/ktime.c	2026-12-22 17:10:20.724893882 +0000
++++ k/kernel/ktime.c	2026-12-22 12:19:40.544558340 +0000
+@@ -9,6 +9,9 @@
+ {
+     ktime_ticks++;
+     net_tick();
++#ifdef BSDUSB
++    { extern void usb_pump(void); usb_pump(); }
++#endif
+     timerfd_tick();
+     for (int i = 0; i < MAX_PROCESSES; i++)
+     {
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/onion.c k/kernel/onion.c
+--- base/notux-kernel/kernel/onion.c	2026-12-22 17:10:20.731453108 +0000
++++ k/kernel/onion.c	2026-12-22 12:19:40.544875280 +0000
+@@ -550,6 +550,9 @@
+ #endif
+     ps2mouse_init();
+     kbdev_init();
++#ifdef BSDUSB
++    { extern void shim_late_init(void); shim_late_init(); }
++#endif
+     int disks = ahci_init();
+     serwrite("AHCI: devices found = ");
+     serwrite_hex32((uint32_t)disks);
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/core.c k/kernel/shim/bsd/core.c
+--- base/notux-kernel/kernel/shim/bsd/core.c	2026-12-22 17:10:20.731665321 +0000
++++ k/kernel/shim/bsd/core.c	2026-12-22 12:20:18.864600673 +0000
+@@ -14,34 +14,122 @@
+ }
+ 
+ /* %s %d %u %x with optional l/ll; enough for driver messages */
+-void bsd_printf(const char *f, ...) {
+-    __builtin_va_list ap; __builtin_va_start(ap, f);
++/* shared formatter: %s %c %d %i %u %x %X %o %p %%, flags 0 - #, width, .precision, * , l ll z h hh */
++typedef void (*bsd_putc_t)(char, void *);
++static void bsd_vformat(bsd_putc_t put, void *arg, const char *f, __builtin_va_list ap) {
+     for (; *f; f++) {
+-        if (*f != '%') { serputc(*f); continue; }
+-        int l = 0; f++;
+-        while ((*f >= '0' && *f <= '9') || *f == '#') f++;
+-        while (*f == 'l' || *f == 'z') { l++; f++; }
+-        if (*f == 's') { serwrite(__builtin_va_arg(ap, const char *)); continue; }
+-        if (*f == '%') { serputc('%'); continue; }
+-        u_int64_t v; int base = *f == 'x' ? 16 : 10;
+-        if (*f == 'd') {
+-            long long s = l ? __builtin_va_arg(ap, long long) : __builtin_va_arg(ap, int);
+-            if (s < 0) { serputc('-'); s = -s; }
+-            v = s;
+-        } else v = l ? __builtin_va_arg(ap, u_int64_t) : __builtin_va_arg(ap, u_int);
+-        char b[24]; int i = 0;
+-        do { b[i++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
+-        while (i) serputc(b[--i]);
++        if (*f != '%') { put(*f, arg); continue; }
++        int left = 0, zero = 0, alt = 0, width = 0, prec = -1, l = 0;
++        for (f++; *f == '-' || *f == '0' || *f == '#' || *f == ' ' || *f == '+'; f++) {
++            if (*f == '-') left = 1; else if (*f == '0') zero = 1; else if (*f == '#') alt = 1;
++        }
++        if (*f == '*') { width = __builtin_va_arg(ap, int); if (width < 0) { left = 1; width = -width; } f++; }
++        else while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
++        if (*f == '.') {
++            f++; prec = 0;
++            if (*f == '*') { prec = __builtin_va_arg(ap, int); f++; }
++            else while (*f >= '0' && *f <= '9') prec = prec * 10 + (*f++ - '0');
++        }
++        for (;; f++) { if (*f == 'l' || *f == 'z' || *f == 'j' || *f == 't') l++; else if (*f != 'h') break; }
++        char c = *f;
++        if (!c) break;
++        char tmp[24]; const char *str = tmp; int len = 0, neg = 0;
++        if (c == '%') { put('%', arg); continue; }
++        if (c == 'c') { tmp[0] = (char)__builtin_va_arg(ap, int); len = 1; }
++        else if (c == 's') {
++            str = __builtin_va_arg(ap, const char *); if (!str) str = "(null)";
++            while (str[len] && (prec < 0 || len < prec)) len++;
++        } else {
++            u_int64_t v; int base = 10; const char *dig = "0123456789abcdef";
++            if (c == 'd' || c == 'i') {
++                long long sv = l ? __builtin_va_arg(ap, long long) : __builtin_va_arg(ap, int);
++                if (sv < 0) { neg = 1; v = (u_int64_t)0 - (u_int64_t)sv; } else v = (u_int64_t)sv;
++            } else {
++                v = l ? __builtin_va_arg(ap, u_int64_t) : __builtin_va_arg(ap, u_int);
++                if (c == 'x') base = 16; else if (c == 'X') { base = 16; dig = "0123456789ABCDEF"; }
++                else if (c == 'o') base = 8;
++                else if (c == 'p') { base = 16; alt = 1; v = (u_int64_t)(unsigned long)__builtin_va_arg(ap, void *); }
++            }
++            char rev[24]; int n = 0;
++            do { rev[n++] = dig[v % base]; v /= base; } while (v);
++            while (prec > n && n < 22) rev[n++] = '0';
++            if (alt && base == 16 && (n > 1 || rev[0] != '0')) { rev[n++] = 'x'; rev[n++] = '0'; }
++            while (n) tmp[len++] = rev[--n];
++            if (neg) { /* sign goes in front of padding zeros */
++                int i; for (i = len; i > 0; i--) tmp[i] = tmp[i - 1];
++                tmp[0] = '-'; len++;
++            }
++        }
++        int pad = width > len ? width - len : 0;
++        if (!left && !zero) while (pad--) put(' ', arg);
++        else if (!left && zero && c != 's' && c != 'c') {
++            int i = 0;
++            if (neg || (alt && len > 1 && tmp[1] == 'x')) { /* keep sign / 0x ahead of the zeros */
++                int pre = neg ? 1 : 2; for (; i < pre; i++) put(tmp[i], arg);
++            }
++            while (pad--) put('0', arg);
++            for (; i < len; i++) put(str[i], arg);
++            continue;
++        } else if (!left) while (pad--) put(' ', arg);
++        for (int i = 0; i < len; i++) put(str[i], arg);
++        if (left) while (pad--) put(' ', arg);
+     }
++}
++static void put_ser(char c, void *a) { (void)a; serputc(c); }
++void bsd_printf(const char *f, ...) {
++    __builtin_va_list ap; __builtin_va_start(ap, f);
++    bsd_vformat(put_ser, 0, f, ap);
++    __builtin_va_end(ap);
++}
++struct snbuf { char *b; size_t n, pos; };
++static void put_sn(char c, void *a) { struct snbuf *s = a; if (s->pos + 1 < s->n) s->b[s->pos] = c; s->pos++; }
++int bsd_snprintf(char *b, size_t n, const char *f, ...) {
++    struct snbuf s = { b, n, 0 };
++    __builtin_va_list ap; __builtin_va_start(ap, f);
++    bsd_vformat(put_sn, &s, f, ap);
+     __builtin_va_end(ap);
++    if (n) b[s.pos < n ? s.pos : n - 1] = 0;
++    return (int)s.pos;
++}
++void bsd_panic_fmt(const char *f, ...) {
++    __builtin_va_list ap; __builtin_va_start(ap, f);
++    serwrite("bsdshim: panic: ");
++    bsd_vformat(put_ser, 0, f, ap);
++    serwrite("\n");
++    for (;;) asm volatile("cli; hlt");
+ }
+ void bsd_panic(const char *msg) {
+     serwrite("bsdshim: panic: "); serwrite(msg); serwrite("\n");
+     for (;;) asm volatile("cli; hlt");
+ }
++volatile u_int64_t usb_spent_ns;   /* time burnt in delay(), so busy-wait loops can measure themselves */
+ void delay(int usec) {
++    if (usec > 0) usb_spent_ns += (u_int64_t)usec * 1000;
+     while (usec-- > 0) asm volatile("outb %%al, $0x80" :: "a"(0));
+ }
++/* string helpers (the kernel keeps its own under other names; these are for imported BSD code) */
++size_t bsd_strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
++int bsd_strcmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return (u_char)*a - (u_char)*b; }
++int bsd_strncmp(const char *a, const char *b, size_t n) {
++    while (n && *a && *a == *b) { a++; b++; n--; }
++    return n ? (u_char)*a - (u_char)*b : 0;
++}
++int bsd_memcmp(const void *a, const void *b, size_t n) {
++    const u_char *x = a, *y = b;
++    for (; n; n--, x++, y++) if (*x != *y) return *x - *y;
++    return 0;
++}
++void *bsd_memmove(void *d, const void *s, size_t n) {
++    u_char *dd = d; const u_char *ss = s;
++    if (dd < ss) for (size_t i = 0; i < n; i++) dd[i] = ss[i];
++    else for (size_t i = n; i > 0; i--) dd[i - 1] = ss[i - 1];
++    return d;
++}
++size_t bsd_strlcat(char *d, const char *s, size_t n) {
++    size_t dl = 0; while (dl < n && d[dl]) dl++;
++    if (dl == n) return n + bsd_strlen(s);
++    return dl + bsd_strlcpy(d + dl, s, n - dl);
++}
+ int copyout(const void *k, void *u, size_t n) { (void)k; (void)u; (void)n; return EFAULT; }
+ 
+ /* page-granular heap; first 16 bytes hold the page count */
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/drivers/usb.mk k/kernel/shim/bsd/drivers/usb.mk
+--- base/notux-kernel/kernel/shim/bsd/drivers/usb.mk	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/drivers/usb.mk	2026-12-22 12:19:44.160999191 +0000
+@@ -0,0 +1 @@
++# USB (xHCI, hub, HID mouse) is built by shim.mk from several files; nothing to list here.
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/bpfilter.h k/kernel/shim/bsd/include/bpfilter.h
+--- base/notux-kernel/kernel/shim/bsd/include/bpfilter.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/bpfilter.h	2026-12-22 07:34:28.130378151 +0000
+@@ -0,0 +1 @@
++#define NBPFILTER 0
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/bsdshim.h k/kernel/shim/bsd/include/bsdshim.h
+--- base/notux-kernel/kernel/shim/bsd/include/bsdshim.h	2026-12-22 17:10:20.732092142 +0000
++++ k/kernel/shim/bsd/include/bsdshim.h	2026-12-22 12:18:54.594316870 +0000
+@@ -76,6 +76,7 @@
+ #define rw_enter_write(l) ((l)->held = 1)
+ #define rw_exit_write(l) ((l)->held = 0)
+ 
++#ifndef _BSDSHIM_NO_SIMPLEQ
+ #define SIMPLEQ_HEAD(name, type) struct name { struct type *sqh_first; struct type **sqh_last; }
+ #define SIMPLEQ_ENTRY(type) struct { struct type *sqe_next; }
+ #define SIMPLEQ_INIT(h) do { (h)->sqh_first = NULL; (h)->sqh_last = &(h)->sqh_first; } while (0)
+@@ -84,11 +85,16 @@
+ #define SIMPLEQ_REMOVE_HEAD(h, f) do { if (((h)->sqh_first = (h)->sqh_first->f.sqe_next) == NULL) (h)->sqh_last = &(h)->sqh_first; } while (0)
+ #define SIMPLEQ_FOREACH_SAFE(v, h, f, t) for ((v) = (h)->sqh_first; (v) && ((t) = (v)->f.sqe_next, 1); (v) = (t))
+ 
++#endif
+ struct buf { u_long b_bcount; };
+ struct bio { void *bio_cookie; };
++#ifndef _BSDSHIM_NO_SIMPLEQ
+ #define SIMPLEQ_INSERT_HEAD(h, e, f) do { if (((e)->f.sqe_next = (h)->sqh_first) == NULL) (h)->sqh_last = &(e)->f.sqe_next; (h)->sqh_first = (e); } while (0)
++#endif
+ /* autoconf */
+-struct device { char dv_xname[16]; int dv_unit; };
++struct cfdata { int cf_flags; int cf_unit; };
++struct cfdriver;
++struct device { char dv_xname[16]; int dv_unit; struct device *dv_parent; struct cfdata *dv_cfdata; int dv_class; int dv_flags; struct cfdriver *dv_cd; };
+ #define DV_DULL 0
+ struct cfdriver { void **cd_devs; char *cd_name; int cd_class; };
+ #define DVACT_POWERDOWN 1
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/ehci.h k/kernel/shim/bsd/include/ehci.h
+--- base/notux-kernel/kernel/shim/bsd/include/ehci.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/ehci.h	2026-12-22 07:34:28.130378151 +0000
+@@ -0,0 +1 @@
++#define NEHCI 0
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/ohci.h k/kernel/shim/bsd/include/ohci.h
+--- base/notux-kernel/kernel/shim/bsd/include/ohci.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/ohci.h	2026-12-22 07:34:28.126378151 +0000
+@@ -0,0 +1 @@
++#define NOHCI 0
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/conf.h k/kernel/shim/bsd/include/sys/conf.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/conf.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/conf.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/endian.h k/kernel/shim/bsd/include/sys/endian.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/endian.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/endian.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/fcntl.h k/kernel/shim/bsd/include/sys/fcntl.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/fcntl.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/fcntl.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/kthread.h k/kernel/shim/bsd/include/sys/kthread.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/kthread.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/kthread.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/mbuf.h k/kernel/shim/bsd/include/sys/mbuf.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/mbuf.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/mbuf.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/proc.h k/kernel/shim/bsd/include/sys/proc.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/proc.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/proc.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/queue.h k/kernel/shim/bsd/include/sys/queue.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/queue.h	2026-12-22 17:10:20.733410337 +0000
++++ k/kernel/shim/bsd/include/sys/queue.h	2026-12-22 07:34:42.007496557 +0000
+@@ -1,2 +1,5 @@
+-#pragma once
++#ifdef USBSHIM
++#include_next <sys/queue.h>
++#else
+ #include <bsdshim.h>
++#endif
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/rwlock.h k/kernel/shim/bsd/include/sys/rwlock.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/rwlock.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/rwlock.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/signal.h k/kernel/shim/bsd/include/sys/signal.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/signal.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/signal.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/socket.h k/kernel/shim/bsd/include/sys/socket.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/socket.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/socket.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/sockio.h k/kernel/shim/bsd/include/sys/sockio.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/sockio.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/sockio.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/task.h k/kernel/shim/bsd/include/sys/task.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/task.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/task.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/time.h k/kernel/shim/bsd/include/sys/time.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/time.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/time.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/timeout.h k/kernel/shim/bsd/include/sys/timeout.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/timeout.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/timeout.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/sys/types.h k/kernel/shim/bsd/include/sys/types.h
+--- base/notux-kernel/kernel/shim/bsd/include/sys/types.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/sys/types.h	2026-12-22 07:34:28.119051998 +0000
+@@ -0,0 +1 @@
++#include <bsdshim.h>
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/uhci.h k/kernel/shim/bsd/include/uhci.h
+--- base/notux-kernel/kernel/shim/bsd/include/uhci.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/uhci.h	2026-12-22 07:34:28.126378151 +0000
+@@ -0,0 +1 @@
++#define NUHCI 0
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/usbshim.h k/kernel/shim/bsd/include/usbshim.h
+--- base/notux-kernel/kernel/shim/bsd/include/usbshim.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/usbshim.h	2026-12-22 12:20:18.877011306 +0000
+@@ -0,0 +1,340 @@
++/* the kernel already has wakeup(), and the NVMe glue has its own config_found(): keep ours apart */
++#define wakeup usb_wakeup
++#define wakeup_one usb_wakeup_one
++#define config_found usb_config_found
++/* SPDX-License-Identifier: MIT
++ * usbshim.h: kernel API surface the OpenBSD USB stack needs, on top of bsdshim.h.
++ * Single CPU, no kernel threads. Everything that would sleep or run in a thread is driven by
++ * usb_pump() (usbglue.c), which the timer tick calls. Included by -include for USB sources only. */
++#pragma once
++#define _BSDSHIM_NO_SIMPLEQ 1   /* the real sys/queue.h supplies SIMPLEQ_* */
++#include <bsdshim.h>
++#include <sys/queue.h>
++
++typedef long ssize_t;
++typedef unsigned long uintptr_t_unused;
++typedef u_int64_t paddr_t, vaddr_t;
++typedef long long quad_t;
++typedef unsigned long long u_quad_t;
++typedef int boolean_t;
++typedef u_int8_t uint8_t_unused;
++
++#define EPERM 1
++#define EIO 5
++#define EAGAIN 35
++#define EBUSY 16
++#define ENODEV 19
++#define EEXIST 17
++#define ETIMEDOUT 60
++#define EWOULDBLOCK EAGAIN
++#define ENOENT 2
++#define ENOBUFS 55
++#define EPIPE 32
++#define EINTR 4
++#define ENOSYS 78
++#define ECANCELED 88
++#define ENOTSUP 91
++#define EMSGSIZE 40
++#define EOPNOTSUPP 45
++#define EPROTO 95
++#define EACCES 13
++#define ENOTTY_ 25
++
++#define M_NOWAIT 8
++#define M_USB 0
++#define M_TEMP 0
++#define M_NOWAIT_ M_NOWAIT
++#define M_DMAMEM_UNUSED 0
++#define INFSLP 0xffffffffffffffffULL
++#define MSEC_TO_NSEC(x) ((u_int64_t)(x) * 1000000ULL)
++#define SEC_TO_NSEC(x) ((u_int64_t)(x) * 1000000000ULL)
++#define USEC_TO_NSEC(x) ((u_int64_t)(x) * 1000ULL)
++#define hz 100
++#define PZERO 22
++#define PRIBIO 16
++#define PWAIT 32
++#define PCATCH 0x100
++#define PNORELOCK 0x200
++#define PUSER 50
++
++/* interrupt levels: everything runs with interrupts as they are, so spl* are no-ops */
++#define IPL_NONE 0
++#define IPL_SOFTUSB 1
++#define IPL_USB 2
++#define IPL_SOFTNET 3
++#define IPL_NET 4
++#define IPL_TTY 5
++#define IPL_MPFLOOR IPL_USB
++#define splusb() 0
++#define splsoftusb() 0
++#define splnet() 0
++#define splsoftnet() 0
++#define spltty() 0
++#define splhigh() 0
++#define splx(s) ((void)(s))
++#define splassert(x) ((void)0)
++#define splsoftassert(x) ((void)0)
++#define KERNEL_LOCK() ((void)0)
++#define KERNEL_UNLOCK() ((void)0)
++#define NET_LOCK() ((void)0)
++#define NET_UNLOCK() ((void)0)
++#define NET_ASSERT_LOCKED() ((void)0)
++#define MUTEX_ASSERT_LOCKED(m) ((void)0)
++#define MUTEX_ASSERT_UNLOCKED(m) ((void)0)
++#define MUTEX_INITIALIZER(ipl) { 0 }
++
++/* rwlocks and mutexes (bsdshim.h has the structs) */
++#define RW_WRITE 1
++#define RW_READ 2
++#define RW_NOSLEEP 4
++#define RW_INTR 8
++#define RW_DUPOK 16
++#define RWL_IS_VNODE_UNUSED 0
++#define rw_enter(l, f) ((l)->held = 1, 0)
++#define rw_enter_read(l) ((l)->held = 1)
++#define rw_exit(l) ((l)->held = 0)
++#define rw_assert_wrlock(l) ((void)0)
++#define rw_assert_unlocked(l) ((void)0)
++#define rw_assert_anylock(l) ((void)0)
++#define rw_status(l) ((l)->held ? RW_WRITE : 0)
++
++/* timeouts: run by usb_pump() */
++struct timeout { void (*to_func)(void *); void *to_arg; u_int64_t to_expire; int to_active; int to_init; };
++#define TIMEOUT_INITIALIZER(f, a) { (f), (a), 0, 0, 1 }
++void timeout_set(struct timeout *, void (*)(void *), void *);
++void timeout_set_proc(struct timeout *, void (*)(void *), void *);
++int timeout_add(struct timeout *, int);
++int timeout_add_msec(struct timeout *, u_int64_t);
++int timeout_add_sec(struct timeout *, int);
++int timeout_add_usec(struct timeout *, u_int64_t);
++int timeout_del(struct timeout *);
++int timeout_del_barrier(struct timeout *);
++int timeout_pending(struct timeout *);
++int timeout_initialized(struct timeout *);
++#define timeout_triggered(t) 0
++
++/* tasks */
++struct taskq;
++struct task { void (*t_func)(void *); void *t_arg; struct task *t_next; int t_queued; };
++extern struct taskq *systq, *systqmp, *softnettq;
++#define TASK_INITIALIZER(f, a) { (f), (a), 0, 0 }
++void task_set(struct task *, void (*)(void *), void *);
++int task_add(struct taskq *, struct task *);
++int task_del(struct taskq *, struct task *);
++struct taskq *taskq_create(const char *, unsigned int, int, unsigned int);
++void taskq_destroy(struct taskq *);
++void taskq_barrier(struct taskq *);
++#define TASKQ_MPSAFE 1
++#define TASKQ_CANTSLEEP 2
++
++/* sleeping: busy-waits while pumping the USB bus; wakeup() releases it */
++int tsleep_nsec(const volatile void *, int, const char *, u_int64_t);
++int msleep_nsec(const volatile void *, struct mutex *, int, const char *, u_int64_t);
++int rwsleep_nsec(const volatile void *, struct rwlock *, int, const char *, u_int64_t);
++void wakeup(const void *);
++void wakeup_one(const void *);
++#define wakeup_n(a, n) wakeup(a)
++extern volatile int cold;
++extern volatile u_int64_t usb_nsecuptime;
++u_int64_t getnsecuptime(void);
++#define nanouptime(ts) ((void)0)
++#define ticks (usb_nsecuptime / 10000000ULL)
++void usb_delay_ms_(int ms);
++#define yield() ((void)0)
++
++/* soft interrupts: queued, run by usb_pump() */
++void *softintr_establish(int, void (*)(void *), void *);
++void softintr_disestablish(void *);
++void softintr_schedule(void *);
++#define IPL_SOFTUSB_ 1
++
++/* kernel threads do not exist; creation is a no-op that returns failure */
++#define kthread_create_deferred(f, a) ((void)0)
++#define kthread_create(f, a, p, n) (-1)
++#define kthread_exit(e) ((void)0)
++
++/* bus_space / bus_dma additions */
++typedef int bus_space_tag_t_;
++#define BUS_DMA_COHERENT 0x10
++#define BUS_DMA_READ 0x20
++#define BUS_DMA_WRITE 0x40
++#define BUS_DMA_STREAMING 0x80
++#define BUS_DMA_NOCACHE 0x100
++#define BUS_DMA_ALLOCNOW_ BUS_DMA_ALLOCNOW
++#define BUS_SPACE_MAP_LINEAR 1
++int bus_dmamap_load_raw(bus_dma_tag_t, bus_dmamap_t, bus_dma_segment_t *, int, bus_size_t, int);
++int bus_dmamap_load_mbuf_unused(void);
++void bus_dmamem_unmap_(bus_dma_tag_t, caddr_t, size_t);
++
++static inline u_int8_t bus_space_read_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o) { (void)t; return *(volatile u_int8_t *)(h + o); }
++static inline u_int16_t bus_space_read_2(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o) { (void)t; return *(volatile u_int16_t *)(h + o); }
++static inline void bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, u_int8_t v) { (void)t; *(volatile u_int8_t *)(h + o) = v; }
++static inline void bus_space_write_2(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, u_int16_t v) { (void)t; *(volatile u_int16_t *)(h + o) = v; }
++static inline int bus_space_subregion(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, bus_size_t s, bus_space_handle_t *nh)
++{ (void)t; (void)s; *nh = h + o; return 0; }
++#define bus_space_unmap(t, h, s) ((void)0)
++
++/* pools: malloc backed */
++struct pool { size_t pr_size; };
++void pool_init(struct pool *, size_t, u_int, int, int, const char *, void *);
++void *pool_get(struct pool *, int);
++void pool_put(struct pool *, void *);
++void pool_destroy(struct pool *);
++#define PR_WAITOK 1
++#define PR_NOWAIT 2
++#define PR_ZERO 4
++#define pool_setipl(p, i) ((void)0)
++
++/* autoconf */
++#define DVACT_DEACTIVATE 0
++#define DVACT_QUIESCE 3
++#define DVACT_SUSPEND 4
++#define DVACT_WAKEUP 5
++#define DV_DULL_ 0
++#define DV_DISK 1
++#define DV_IFNET 2
++#define DV_TTY 3
++#define DV_DULL_UNUSED 0
++#define CD_COCOVM 1
++#define CD_SKIPHIBERNATE 2
++#define DETACH_FORCE 1
++#define DETACH_QUIET 2
++#define DEVNAME(sc) ((sc)->sc_dev.dv_xname)
++struct cfattach { size_t ca_devsize; int (*ca_match)(struct device *, void *, void *); void (*ca_attach)(struct device *, struct device *, void *);
++    int (*ca_detach)(struct device *, int); int (*ca_activate)(struct device *, int); };
++#define CFATTACH_DECL_UNUSED
++#define FSCHG_UNUSED 0
++struct device *config_found_sm(struct device *, void *, int (*)(void *, const char *), int (*)(struct device *, void *, void *));
++int config_detach(struct device *, int);
++void config_pending_incr(void);
++void config_pending_decr(void);
++int config_detach_children(struct device *, int);
++struct device *device_ref(struct device *);
++void device_unref(struct device *);
++#define DEVICE_UNUSED
++extern struct cfdriver usb_cd, uhub_cd, uhidev_cd, ums_cd, xhci_cd;
++int nomatch_(void);
++#define uhub_cd_UNUSED
++
++/* printf family used by drivers */
++#define log(l, ...) bsd_printf(__VA_ARGS__)
++#define LOG_ERR 3
++#define LOG_WARNING 4
++#define LOG_DEBUG 7
++#define aprint_error printf
++#define UNCONF 1
++#define QUIET 2
++#undef panic
++void bsd_panic_fmt(const char *, ...);
++#define panic(...) bsd_panic_fmt(__VA_ARGS__)
++struct timeval { long tv_sec; long tv_usec; };
++struct timespec { long tv_sec; long tv_nsec; };
++struct itimerval_unused { int x; };
++int ratecheck(struct timeval *, const struct timeval *);
++void microuptime(struct timeval *);
++#define getmicrouptime microuptime
++#define _IO(g, n) (0x20000000u | ((g) << 8) | (n))
++#define _IOR(g, n, t) (0x40000000u | ((sizeof(t) & 0x1fff) << 16) | ((g) << 8) | (n))
++#define _IOW(g, n, t) (0x80000000u | ((sizeof(t) & 0x1fff) << 16) | ((g) << 8) | (n))
++#undef _IOWR
++#define _IOWR(g, n, t) (0xc0000000u | ((sizeof(t) & 0x1fff) << 16) | ((g) << 8) | (n))
++#define IOCPARM_LEN(x) (((x) >> 16) & 0x1fff)
++int snprintf(char *, size_t, const char *, ...);
++int vsnprintf(char *, size_t, const char *, __builtin_va_list);
++int bsd_snprintf(char *, size_t, const char *, ...);
++#define snprintf bsd_snprintf
++size_t strlen(const char *);
++int strcmp(const char *, const char *);
++int strncmp(const char *, const char *, size_t);
++char *strncpy(char *, const char *, size_t);
++int memcmp(const void *, const void *, size_t);
++void *memmove(void *, const void *, size_t);
++#define bcopy(s, d, n) bsd_memmove((d), (s), (n))
++#define bcmp(a, b, n) memcmp((a), (b), (n))
++#define bzero(d, n) bsd_memset((d), 0, (n))
++void *bsd_memmove(void *, const void *, size_t);
++#define memmove bsd_memmove
++int bsd_memcmp(const void *, const void *, size_t);
++#define memcmp bsd_memcmp
++size_t bsd_strlen(const char *);
++#define strlen bsd_strlen
++int bsd_strcmp(const char *, const char *);
++#define strcmp bsd_strcmp
++int bsd_strncmp(const char *, const char *, size_t);
++#define strncmp bsd_strncmp
++size_t bsd_strlcat(char *, const char *, size_t);
++#define strlcat bsd_strlcat
++#define bcopy_unused 0
++#define timingsafe_bcmp memcmp
++
++/* misc */
++struct proc { int p_pid; };
++#define curproc ((struct proc *)0)
++#define suser(p) 0
++#define MAXPATHLEN 1024
++#define INT_MAX 2147483647
++#define UINT_MAX 4294967295U
++#define LONG_MAX 9223372036854775807L
++#define USHRT_MAX 65535
++#define CHAR_BIT 8
++#define PAGE_MASK (PAGE_SIZE - 1)
++#define round_page(x) (((x) + PAGE_MASK) & ~PAGE_MASK)
++#define trunc_page(x) ((x) & ~PAGE_MASK)
++#define howmany(x, y) (((x) + ((y) - 1)) / (y))
++#define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))
++#define rounddown(x, y) (((x) / (y)) * (y))
++#define MAX(a, b) ((a) > (b) ? (a) : (b))
++#define offsetof(t, m) __builtin_offsetof(t, m)
++#define __predict_false(x) __builtin_expect((x) != 0, 0)
++#define __predict_true(x) __builtin_expect((x) != 0, 1)
++#define __unused __attribute__((unused))
++#define __UNCONST(x) ((void *)(uintptr_t)(x))
++#define __BEGIN_DECLS
++#define __END_DECLS
++#define __inline inline
++#define NBBY 8
++#define bit_unused 0
++#define __NO_RETURN_UNUSED
++typedef unsigned long uintptr_t_;
++#ifndef _STDINT_USBSHIM
++#define _STDINT_USBSHIM
++#endif
++#define DPRINTFN_UNUSED
++#define __diagused
++#define __kprobe
++#define __read_mostly
++#define __BIT(n) (1U << (n))
++#define atomic_inc_int(p) ((void)__atomic_fetch_add((p), 1, __ATOMIC_SEQ_CST))
++#define atomic_dec_int(p) ((void)__atomic_fetch_sub((p), 1, __ATOMIC_SEQ_CST))
++#define atomic_setbits_int(p, b) ((void)__atomic_fetch_or((p), (b), __ATOMIC_SEQ_CST))
++#define atomic_clearbits_int(p, b) ((void)__atomic_fetch_and((p), ~(b), __ATOMIC_SEQ_CST))
++#define atomic_cas_uint(p, o, n) __sync_val_compare_and_swap((p), (o), (n))
++#define atomic_inc_long(p) ((void)__atomic_fetch_add((p), 1, __ATOMIC_SEQ_CST))
++#define atomic_dec_long(p) ((void)__atomic_fetch_sub((p), 1, __ATOMIC_SEQ_CST))
++
++/* endian helpers beyond bsdshim.h */
++#define htobe16(v) __builtin_bswap16(v)
++#define htobe32(v) __builtin_bswap32(v)
++#define betoh16(v) __builtin_bswap16(v)
++#define betoh32(v) __builtin_bswap32(v)
++#define swap16(v) __builtin_bswap16(v)
++#define swap32(v) __builtin_bswap32(v)
++#define letoh16_(v) (v)
++#define lemtoh16_(p) lemtoh16(p)
++#define htolem16_(p, v) htolem16(p, v)
++#define UGETW(w) ((w)[0] | ((w)[1] << 8))
++
++/* wscons mouse, as far as hidms.c and ums.c use it */
++struct wsmousehw_unused { int dummy; };
++
++/* tap hook (usbpcap): nothing */
++#define bpf_unused 0
++
++/* odds and ends found by linking */
++#define DELAY(x) delay(x)
++#define KASSERTMSG(c, ...) ((void)0)
++#define splraise(x) 0
++static inline int max(int a, int b) { return a > b ? a : b; }
++static inline int min(int a, int b) { return a < b ? a : b; }
++static inline int fls(int v) { return v ? 32 - __builtin_clz((unsigned)v) : 0; }
++int config_deactivate(struct device *);
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/include/xhci.h k/kernel/shim/bsd/include/xhci.h
+--- base/notux-kernel/kernel/shim/bsd/include/xhci.h	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/include/xhci.h	2026-12-22 07:34:28.130378151 +0000
+@@ -0,0 +1 @@
++#define NXHCI 0
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/usbglue.c k/kernel/shim/bsd/usbglue.c
+--- base/notux-kernel/kernel/shim/bsd/usbglue.c	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/usbglue.c	2026-12-22 12:26:30.706495635 +0000
+@@ -0,0 +1,481 @@
++/* SPDX-License-Identifier: MIT
++ * usbglue.c: what notux provides so OpenBSD's USB stack (xhci, usbdi, uhub, uhidev, ums, hid) runs unmodified.
++ *
++ * notux has no kernel threads and no sleeping, so:
++ *   - usb.c (bus attach, task threads, ioctl nodes) is replaced by the short versions below;
++ *   - everything that would run in a thread or wait for an interrupt is driven by usb_pump(), which the
++ *     timer tick calls and which tsleep() spins on;
++ *   - interrupts are not used: xhci is polled.
++ * Everything here runs from the timer tick or from boot, so there is no concurrency inside the USB code. */
++#include <dev/usb/usb.h>
++#include <dev/usb/usbdi.h>
++#include <dev/usb/usbdivar.h>
++#include <dev/usb/xhcireg.h>
++#include <dev/usb/xhcivar.h>
++#include <dev/wscons/wsconsio.h>
++#include <dev/wscons/wsmousevar.h>
++
++extern u_int64_t ktime_monotonic_ns(void);
++extern volatile u_int64_t usb_spent_ns;
++extern void *pmm_alloc_contig(u_int32_t pages);
++int xhci_intr1(struct xhci_softc *);
++int usbin_mouse_register(const char *name, const char *phys, unsigned vendor, unsigned product, int wheel);
++void usbin_mouse_report(int h, int dx, int dy, int dz, unsigned btns);
++
++struct usb_softc {
++    struct device sc_dev; struct usbd_bus *sc_bus; struct usbd_port sc_port; int sc_speed;
++    struct usb_task sc_explore_task; struct timeval sc_ptime;
++};
++void usb_pump(void);
++volatile int cold;                      /* 0: take the normal (sleeping) code paths, tsleep() spins */
++static int usb_ready, pump_depth;
++
++/* ---- time ---------------------------------------------------------------------------------------------- */
++u_int64_t getnsecuptime(void) { return ktime_monotonic_ns() + usb_spent_ns; }
++void microuptime(struct timeval *tv) {
++    u_int64_t n = getnsecuptime();
++    tv->tv_sec = (long)(n / 1000000000ULL); tv->tv_usec = (long)((n % 1000000000ULL) / 1000);
++}
++int ratecheck(struct timeval *last, const struct timeval *min) {
++    struct timeval now; microuptime(&now);
++    long long d = ((long long)now.tv_sec - last->tv_sec) * 1000000 + (now.tv_usec - last->tv_usec);
++    long long m = (long long)min->tv_sec * 1000000 + min->tv_usec;
++    if (last->tv_sec == 0 && last->tv_usec == 0) { *last = now; return 1; }
++    if (d >= m) { *last = now; return 1; }
++    return 0;
++}
++
++/* ---- timeouts ------------------------------------------------------------------------------------------ */
++#define MAXTO 128
++static struct timeout *to_tab[MAXTO];
++void timeout_set(struct timeout *t, void (*f)(void *), void *a) { t->to_func = f; t->to_arg = a; t->to_active = 0; t->to_init = 1; t->to_expire = 0; }
++void timeout_set_proc(struct timeout *t, void (*f)(void *), void *a) { timeout_set(t, f, a); }
++static int timeout_add_ns(struct timeout *t, u_int64_t ns) {
++    int was = t->to_active;
++    t->to_expire = getnsecuptime() + ns;
++    if (!was) {
++        int i;
++        for (i = 0; i < MAXTO; i++) if (!to_tab[i]) { to_tab[i] = t; break; }
++        if (i == MAXTO) bsd_panic("usb: timeout table full");
++        t->to_active = 1;
++    }
++    return !was;
++}
++int timeout_add(struct timeout *t, int ticks_) { return timeout_add_ns(t, (u_int64_t)ticks_ * (1000000000ULL / hz)); }
++int timeout_add_msec(struct timeout *t, u_int64_t ms) { return timeout_add_ns(t, ms * 1000000ULL); }
++int timeout_add_usec(struct timeout *t, u_int64_t us) { return timeout_add_ns(t, us * 1000ULL); }
++int timeout_add_sec(struct timeout *t, int s) { return timeout_add_ns(t, (u_int64_t)s * 1000000000ULL); }
++int timeout_del(struct timeout *t) {
++    if (!t->to_active) return 0;
++    for (int i = 0; i < MAXTO; i++) if (to_tab[i] == t) to_tab[i] = 0;
++    t->to_active = 0;
++    return 1;
++}
++int timeout_del_barrier(struct timeout *t) { return timeout_del(t); }
++int timeout_pending(struct timeout *t) { return t->to_active; }
++int timeout_initialized(struct timeout *t) { return t->to_init; }
++static void run_timeouts(void) {
++    u_int64_t now = getnsecuptime();
++    for (int i = 0; i < MAXTO; i++) {
++        struct timeout *t = to_tab[i];
++        if (t && t->to_expire <= now) { to_tab[i] = 0; t->to_active = 0; t->to_func(t->to_arg); }
++    }
++}
++
++/* ---- generic tasks and soft interrupts ----------------------------------------------------------------- */
++struct taskq { int dummy; };
++static struct taskq tq_sys, tq_mp, tq_net;
++struct taskq *systq = &tq_sys, *systqmp = &tq_mp, *softnettq = &tq_net;
++static struct task *task_head, *task_tail;
++void task_set(struct task *t, void (*f)(void *), void *a) { t->t_func = f; t->t_arg = a; t->t_next = 0; t->t_queued = 0; }
++int task_add(struct taskq *q, struct task *t) {
++    (void)q;
++    if (t->t_queued) return 0;
++    t->t_queued = 1; t->t_next = 0;
++    if (task_tail) task_tail->t_next = t; else task_head = t;
++    task_tail = t;
++    return 1;
++}
++int task_del(struct taskq *q, struct task *t) {
++    (void)q;
++    if (!t->t_queued) return 0;
++    struct task **pp = &task_head, *prev = 0;
++    for (; *pp; prev = *pp, pp = &(*pp)->t_next) if (*pp == t) { *pp = t->t_next; if (task_tail == t) task_tail = prev; break; }
++    t->t_queued = 0;
++    return 1;
++}
++struct taskq *taskq_create(const char *n, unsigned int ipl, int fl, unsigned int x) { (void)n; (void)ipl; (void)fl; (void)x; return &tq_sys; }
++void taskq_destroy(struct taskq *q) { (void)q; }
++void taskq_barrier(struct taskq *q) { (void)q; }
++static void run_generic_tasks(void) {
++    struct task *t;
++    while ((t = task_head)) {
++        task_head = t->t_next; if (!task_head) task_tail = 0;
++        t->t_queued = 0;
++        t->t_func(t->t_arg);
++    }
++}
++
++struct softintr { void (*fn)(void *); void *arg; int pending; };
++static struct softintr sitab[8];
++void *softintr_establish(int ipl, void (*fn)(void *), void *arg) {
++    (void)ipl;
++    for (int i = 0; i < 8; i++) if (!sitab[i].fn) { sitab[i].fn = fn; sitab[i].arg = arg; sitab[i].pending = 0; return &sitab[i]; }
++    return 0;
++}
++void softintr_disestablish(void *h) { struct softintr *s = h; if (s) { s->fn = 0; s->pending = 0; } }
++void softintr_schedule(void *h) { struct softintr *s = h; if (s) s->pending = 1; }
++static void run_softintrs(void) {
++    for (int i = 0; i < 8; i++) {
++        struct softintr *s = &sitab[i];
++        if (s->fn && s->pending) { s->pending = 0; s->fn(s->arg); }
++    }
++}
++
++/* ---- sleeping: spin while pumping the bus ---------------------------------------------------------------- */
++struct sleeper { const void *id; int woken; };
++static struct sleeper sleepers[16];
++void wakeup(const void *id) { for (int i = 0; i < 16; i++) if (sleepers[i].id == id) sleepers[i].woken = 1; }
++void wakeup_one(const void *id) { wakeup(id); }
++int tsleep_nsec(const volatile void *id, int prio, const char *msg, u_int64_t ns) {
++    (void)prio; (void)msg;
++    struct sleeper *s = 0;
++    for (int i = 0; i < 16; i++) if (!sleepers[i].id) { s = &sleepers[i]; break; }
++    if (!s) bsd_panic("usb: too many sleepers");
++    s->id = (const void *)id; s->woken = 0;
++    u_int64_t start = getnsecuptime(), lim = ns == INFSLP ? 30ULL * 1000000000ULL : ns;
++    int rv = 0;
++    for (;;) {
++        usb_pump();
++        if (s->woken) break;
++        if (getnsecuptime() - start >= lim) { rv = EWOULDBLOCK; break; }
++        delay(20);
++    }
++    s->id = 0;
++    return rv;
++}
++int msleep_nsec(const volatile void *id, struct mutex *m, int prio, const char *msg, u_int64_t ns) { (void)m; return tsleep_nsec(id, prio, msg, ns); }
++int rwsleep_nsec(const volatile void *id, struct rwlock *l, int prio, const char *msg, u_int64_t ns) { (void)l; return tsleep_nsec(id, prio, msg, ns); }
++
++/* ---- pools ----------------------------------------------------------------------------------------------- */
++void pool_init(struct pool *p, size_t sz, u_int al, int ipl, int fl, const char *n, void *a) { (void)al; (void)ipl; (void)fl; (void)n; (void)a; p->pr_size = sz; }
++void *pool_get(struct pool *p, int fl) { (void)fl; return bsd_malloc(p->pr_size, M_CANFAIL); }
++void pool_put(struct pool *p, void *v) { (void)p; bsd_free(v); }
++void pool_destroy(struct pool *p) { (void)p; }
++
++/* ---- autoconf, just enough --------------------------------------------------------------------------------- */
++static int config_pending;
++void config_pending_incr(void) { config_pending++; }
++void config_pending_decr(void) { if (config_pending > 0) config_pending--; }
++struct device *device_ref(struct device *d) { return d; }
++void device_unref(struct device *d) { (void)d; }
++
++struct drvrow { struct cfdriver *cd; const struct cfattach *ca; const char *parent; };
++extern struct cfdriver uhub_cd, uhidev_cd, ums_cd;
++extern const struct cfattach uhub_ca, uhub_uhub_ca, uhidev_ca, ums_ca;
++struct cfdriver wsmouse_cd = { 0, "wsmouse", DV_DULL };
++static int wsmouse_match(struct device *, void *, void *);
++static void wsmouse_attach(struct device *, struct device *, void *);
++static const struct cfattach wsmouse_ca = { sizeof(struct device) + 64, wsmouse_match, wsmouse_attach, 0, 0 };
++static const struct drvrow drvtab[] = {
++    { &uhub_cd, &uhub_ca, "usb" },
++    { &uhub_cd, &uhub_uhub_ca, "uhub" },
++    { &uhidev_cd, &uhidev_ca, "uhub" },
++    { &ums_cd, &ums_ca, "uhidev" },
++    { &wsmouse_cd, &wsmouse_ca, "ums" },
++};
++#define NDRV (sizeof drvtab / sizeof drvtab[0])
++static const char *units_name[8]; static int units_n[8];
++static int next_unit(const char *name) {
++    for (int i = 0; i < 8; i++) {
++        if (units_name[i] && !bsd_strcmp(units_name[i], name)) return units_n[i]++;
++        if (!units_name[i]) { units_name[i] = name; units_n[i] = 1; return 0; }
++    }
++    return 0;
++}
++static struct cfdata dummy_cf;
++static const char *cd_of(struct device *d) { return d->dv_cd ? d->dv_cd->cd_name : ""; }
++struct device *config_found_sm(struct device *parent, void *aux, int (*print)(void *, const char *),
++    int (*submatch)(struct device *, void *, void *)) {
++    (void)submatch;
++    int best = 0, bi = -1;
++    for (unsigned i = 0; i < NDRV; i++) {
++        if (bsd_strcmp(drvtab[i].parent, cd_of(parent))) continue;
++        int r = drvtab[i].ca->ca_match(parent, &dummy_cf, aux);
++        if (r > best) { best = r; bi = (int)i; }
++    }
++    if (bi < 0) { if (print) print(aux, parent->dv_xname); return 0; }
++    const struct drvrow *r = &drvtab[bi];
++    struct device *dv = bsd_malloc(r->ca->ca_devsize, M_CANFAIL);
++    if (!dv) return 0;
++    dv->dv_cd = r->cd; dv->dv_unit = next_unit(r->cd->cd_name); dv->dv_parent = parent; dv->dv_cfdata = &dummy_cf;
++    bsd_snprintf(dv->dv_xname, sizeof dv->dv_xname, "%s%d", r->cd->cd_name, dv->dv_unit);
++    bsd_printf("%s at %s", dv->dv_xname, parent->dv_xname);
++    if (print) print(aux, 0);
++    r->ca->ca_attach(parent, dv, aux);
++    return dv;
++}
++struct device *config_found(struct device *parent, void *aux, int (*print)(void *, const char *)) {
++    return config_found_sm(parent, aux, print, 0);
++}
++int config_detach(struct device *dv, int flags) {
++    for (unsigned i = 0; i < NDRV; i++)
++        if (drvtab[i].cd == dv->dv_cd) {
++            int rv = drvtab[i].ca->ca_detach ? drvtab[i].ca->ca_detach(dv, flags) : 0;
++            if (rv) return rv;
++            break;
++        }
++    bsd_free(dv);
++    return 0;
++}
++int config_detach_children(struct device *p, int f) { (void)p; (void)f; return 0; }
++int usbctlprint(void *aux, const char *pnp) { (void)aux; if (pnp) bsd_printf("usb at %s", pnp); return UNCONF; }
++
++/* ---- usb.c replacement: tasks, explore, attach -------------------------------------------------------------- */
++static TAILQ_HEAD(, usb_task) usb_explore_tasks = TAILQ_HEAD_INITIALIZER(usb_explore_tasks);
++static TAILQ_HEAD(, usb_task) usb_generic_tasks = TAILQ_HEAD_INITIALIZER(usb_generic_tasks);
++static TAILQ_HEAD(, usb_task) usb_abort_tasks = TAILQ_HEAD_INITIALIZER(usb_abort_tasks);
++int explore_pending;
++static int usb_nbuses;
++
++void usb_add_task(struct usbd_device *dev, struct usb_task *task) {
++    if (usbd_is_dying(dev) && task->type != USB_TASK_TYPE_ABORT) return;
++    if (!(task->state & USB_TASK_STATE_ONQ)) {
++        switch (task->type) {
++        case USB_TASK_TYPE_ABORT: TAILQ_INSERT_TAIL(&usb_abort_tasks, task, next); break;
++        case USB_TASK_TYPE_EXPLORE: TAILQ_INSERT_TAIL(&usb_explore_tasks, task, next); break;
++        default: TAILQ_INSERT_TAIL(&usb_generic_tasks, task, next); break;
++        }
++        task->state |= USB_TASK_STATE_ONQ;
++        task->dev = dev;
++    }
++}
++void usb_rem_task(struct usbd_device *dev, struct usb_task *task) {
++    (void)dev;
++    if (!(task->state & USB_TASK_STATE_ONQ)) return;
++    switch (task->type) {
++    case USB_TASK_TYPE_ABORT: TAILQ_REMOVE(&usb_abort_tasks, task, next); break;
++    case USB_TASK_TYPE_EXPLORE: TAILQ_REMOVE(&usb_explore_tasks, task, next); break;
++    default: TAILQ_REMOVE(&usb_generic_tasks, task, next); break;
++    }
++    task->state &= ~USB_TASK_STATE_ONQ;
++}
++void usb_wait_task(struct usbd_device *dev, struct usb_task *task) {
++    (void)dev;
++    while (task->state != USB_TASK_STATE_NONE) tsleep_nsec(task, PWAIT, "endtask", MSEC_TO_NSEC(100));
++}
++void usb_rem_wait_task(struct usbd_device *dev, struct usb_task *task) { usb_rem_task(dev, task); usb_wait_task(dev, task); }
++
++#define RUNQ(name, head) static int name(void) { \
++    struct usb_task *task = TAILQ_FIRST(&head); \
++    if (!task) return 0; \
++    TAILQ_REMOVE(&head, task, next); \
++    task->state |= USB_TASK_STATE_RUN; task->state &= ~USB_TASK_STATE_ONQ; \
++    if (!usbd_is_dying(task->dev)) task->fun(task->arg); \
++    task->state &= ~USB_TASK_STATE_RUN; \
++    if (task->state == USB_TASK_STATE_NONE) wakeup(task); \
++    return 1; }
++RUNQ(run_abort_q, usb_abort_tasks)
++RUNQ(run_explore_q, usb_explore_tasks)
++RUNQ(run_generic_q, usb_generic_tasks)
++
++void usb_needs_explore(struct usbd_device *dev, int first_explore) {
++    struct usb_softc *usbctl = (struct usb_softc *)dev->bus->usbctl;
++    if (!first_explore && (dev->bus->flags & USB_BUS_CONFIG_PENDING)) return;
++    usb_add_task(dev, &usbctl->sc_explore_task);
++}
++void usb_needs_reattach(struct usbd_device *dev) { dev->powersrc->reattach = 1; usb_needs_explore(dev, 0); }
++void usb_schedsoftintr(struct usbd_bus *bus) {
++    if (bus->soft == NULL) return;
++    if (bus->use_polling) bus->methods->soft_intr(bus); else softintr_schedule(bus->soft);
++}
++void usb_tap(struct usbd_bus *bus, struct usbd_xfer *xfer, uint8_t dir) { (void)bus; (void)xfer; (void)dir; }
++
++static void usb_explore(void *v) {
++    struct usb_softc *sc = v;
++    if (sc->sc_bus->dying) return;
++    if (sc->sc_bus->flags & USB_BUS_CONFIG_PENDING) {
++        struct timeval now, waited;
++        microuptime(&now);
++        waited.tv_sec = now.tv_sec - sc->sc_ptime.tv_sec; waited.tv_usec = now.tv_usec - sc->sc_ptime.tv_usec;
++        int ms = (int)(waited.tv_sec * 1000 + waited.tv_usec / 1000);
++        int pwrdly = sc->sc_bus->root_hub->hub->powerdelay + USB_EXTRA_POWER_UP_TIME;
++        if (pwrdly > ms) usb_delay_ms(sc->sc_bus, pwrdly - ms);
++    }
++    if (sc->sc_bus->flags & USB_BUS_DISCONNECTING) {
++        sc->sc_bus->dying = 1;
++        if (sc->sc_port.device != NULL) { usbd_detach(sc->sc_port.device, (struct device *)sc); sc->sc_port.device = NULL; }
++        sc->sc_bus->flags &= ~USB_BUS_DISCONNECTING;
++    } else {
++        sc->sc_bus->root_hub->hub->explore(sc->sc_bus->root_hub);
++    }
++    if (sc->sc_bus->flags & USB_BUS_CONFIG_PENDING) {
++        config_pending_decr();
++        sc->sc_bus->flags &= ~USB_BUS_CONFIG_PENDING;
++        usb_add_task(sc->sc_bus->root_hub, &sc->sc_explore_task);   /* once more for changes seen meanwhile */
++    }
++}
++
++static int usb_attach_roothub(struct usb_softc *sc) {
++    if (usbd_new_device(&sc->sc_dev, sc->sc_bus, 0, sc->sc_speed, 0, &sc->sc_port)) {
++        bsd_printf("%s: root hub problem\n", sc->sc_dev.dv_xname); sc->sc_bus->dying = 1; return 1;
++    }
++    struct usbd_device *dev = sc->sc_port.device;
++    if (dev->hub == NULL) { bsd_printf("%s: root device is not a hub\n", sc->sc_dev.dv_xname); sc->sc_bus->dying = 1; return 1; }
++    sc->sc_bus->root_hub = dev;
++    return 0;
++}
++
++void usb_attach(struct device *parent, struct device *self, void *aux) {
++    struct usb_softc *sc = (struct usb_softc *)self;
++    static const char *const rev[] = USBREV_STR;
++    (void)parent;
++    usb_nbuses++;
++    sc->sc_bus = aux; sc->sc_bus->usbctl = self; sc->sc_port.power = USB_MAX_POWER;
++    int usbrev = sc->sc_bus->usbrev;
++    bsd_printf(": USB revision %s", rev[usbrev]);
++    switch (usbrev) {
++    case USBREV_1_0: case USBREV_1_1: sc->sc_speed = USB_SPEED_FULL; break;
++    case USBREV_2_0: sc->sc_speed = USB_SPEED_HIGH; break;
++    case USBREV_3_0: sc->sc_speed = USB_SPEED_SUPER; break;
++    default: bsd_printf(", not supported\n"); sc->sc_bus->dying = 1; return;
++    }
++    bsd_printf("\n");
++    sc->sc_bus->flags |= USB_BUS_CONFIG_PENDING;
++    usb_init_task(&sc->sc_explore_task, usb_explore, sc, USB_TASK_TYPE_EXPLORE);
++    sc->sc_bus->soft = softintr_establish(IPL_SOFTUSB, sc->sc_bus->methods->soft_intr, sc->sc_bus);
++    if (sc->sc_bus->soft == NULL) { bsd_printf("%s: can't register softintr\n", sc->sc_dev.dv_xname); sc->sc_bus->dying = 1; return; }
++    usb_attach_roothub(sc);
++    if (!sc->sc_bus->dying) {
++        microuptime(&sc->sc_ptime);
++        config_pending_incr();
++        usb_needs_explore(sc->sc_bus->root_hub, 1);
++    }
++}
++
++/* ---- the pump -------------------------------------------------------------------------------------------- */
++#define MAXBUS 2
++static struct xhci_softc xhci_sc[MAXBUS];
++static struct usb_softc usb_sc[MAXBUS];
++static int nxhci;
++
++void usb_pump(void) {
++    if (!usb_ready || pump_depth >= 4) return;
++    pump_depth++;
++    for (int i = 0; i < nxhci; i++) if (!xhci_sc[i].sc_dead) xhci_intr1(&xhci_sc[i]);
++    run_softintrs();
++    run_timeouts();
++    while (run_abort_q()) ;
++    if (pump_depth == 1) {            /* explore and generic tasks may sleep (spin), so never nest them */
++        int did;
++        do {
++            did = run_explore_q();
++            did |= run_generic_q();
++            run_generic_tasks();
++            run_softintrs();
++        } while (did);
++    }
++    pump_depth--;
++}
++
++/* ---- wsmouse: our end of hidms.c's output -------------------------------------------------------------------- */
++struct wsmouse_softc { struct device sc_dev; const struct wsmouse_accessops *ops; void *cookie; int h, wheel; unsigned btns; int dx, dy, dz; };
++int wsmousedevprint(void *aux, const char *pnp) { (void)aux; (void)pnp; return UNCONF; }
++static int wsmouse_match(struct device *p, void *m, void *a) { (void)p; (void)m; (void)a; return 1; }
++static void wsmouse_attach(struct device *parent, struct device *self, void *aux) {
++    struct wsmouse_softc *sc = (struct wsmouse_softc *)self;
++    struct wsmousedev_attach_args *a = aux;
++    sc->ops = a->accessops; sc->cookie = a->accesscookie;
++    sc->h = usbin_mouse_register("USB HID Mouse", parent->dv_xname, 0, 0, 1);
++    bsd_printf(": mouse, input %d\n", sc->h);
++    if (sc->h >= 0 && sc->ops->enable) sc->ops->enable(sc->cookie);
++}
++void wsmouse_buttons(struct device *d, u_int b) { ((struct wsmouse_softc *)d)->btns = b; }
++void wsmouse_motion(struct device *d, int dx, int dy, int dz, int dw) {
++    struct wsmouse_softc *s = (struct wsmouse_softc *)d; (void)dw;
++    s->dx += dx; s->dy += dy; s->dz += dz;
++}
++void wsmouse_position(struct device *d, int x, int y) { (void)d; (void)x; (void)y; }
++void wsmouse_touch(struct device *d, int p, int c) { (void)d; (void)p; (void)c; }
++void wsmouse_mtstate(struct device *d, int a, int b, int c, int e) { (void)d; (void)a; (void)b; (void)c; (void)e; }
++void wsmouse_set(struct device *d, enum wsmouseval t, int v, int a) { (void)d; (void)t; (void)v; (void)a; }
++void wsmouse_input_sync(struct device *d) {
++    struct wsmouse_softc *s = (struct wsmouse_softc *)d;
++    /* wscons: button 0 left, 1 middle, 2 right; y grows upward. evdev: bit0 left, bit1 right, bit2 middle; y grows downward. */
++    unsigned b = (s->btns & 1) | ((s->btns & 4) ? 2 : 0) | ((s->btns & 2) ? 4 : 0);
++    usbin_mouse_report(s->h, s->dx, -s->dy, s->dz, b);   /* HID wheel: forward/up is positive, same as evdev */
++    s->dx = s->dy = s->dz = 0;
++}
++
++/* ---- PCI: find and start xHCI -------------------------------------------------------------------------------- */
++static void pci_outl(u_int16_t port, u_int32_t v) { asm volatile("outl %0, %1" :: "a"(v), "Nd"(port)); }
++static u_int32_t pci_inl(u_int16_t port) { u_int32_t v; asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
++static u_int32_t pci_rd(u_int32_t a, int off) { pci_outl(0xCF8, a | off); return pci_inl(0xCFC); }
++static void pci_wr(u_int32_t a, int off, u_int32_t v) { pci_outl(0xCF8, a | off); pci_outl(0xCFC, v); }
++
++/* take the controller from the BIOS (USB legacy support extended capability) */
++static void xhci_bios_handoff(u_int8_t *base) {
++    u_int32_t hcc = *(volatile u_int32_t *)(base + 0x10);
++    u_int32_t off = (hcc >> 16) << 2;
++    for (int guard = 0; off && guard < 64; guard++) {
++        volatile u_int32_t *cap = (volatile u_int32_t *)(base + off);
++        u_int32_t v = *cap;
++        if ((v & 0xff) == 1) {                          /* USB Legacy Support */
++            if (v & (1u << 16)) {                        /* BIOS owns it */
++                *cap = v | (1u << 24);                   /* ask for it */
++                for (int i = 0; i < 1000 && (*cap & (1u << 16)); i++) delay(1000);
++                if (*cap & (1u << 16)) bsd_printf("xhci: BIOS did not release the controller\n");
++            }
++            volatile u_int32_t *ctl = cap + 1;           /* silence SMIs, clear pending events */
++            *ctl = (*ctl & ~((7u << 1) | (0xffu << 5) | (7u << 17))) | (7u << 29);
++            return;
++        }
++        u_int32_t next = (v >> 8) & 0xff;
++        if (!next) break;
++        off += next << 2;
++    }
++}
++
++void bsd_attach_usb(void) {
++    for (u_int32_t i = 0; i < 65536 && nxhci < MAXBUS; i++) {
++        u_int32_t a = 0x80000000u | i << 8;
++        if ((pci_rd(a, 0) & 0xffff) == 0xffff || pci_rd(a, 8) >> 8 != 0x0c0330) continue;
++        u_int32_t lo = pci_rd(a, 0x10), hi = (lo & 6) == 4 ? pci_rd(a, 0x14) : 0;
++        if (hi || !(lo & ~0xfu)) { bsd_printf("xhci%d: BAR unset or above 4G, not supported yet\n", nxhci); continue; }
++        pci_wr(a, 4, (pci_rd(a, 4) & 0xffff) | 0x406);   /* memory, bus master, INTx off: we poll */
++        struct xhci_softc *sc = &xhci_sc[nxhci];
++        bsd_snprintf(sc->sc_bus.bdev.dv_xname, sizeof sc->sc_bus.bdev.dv_xname, "xhci%d", nxhci);
++        sc->sc_bus.bdev.dv_cd = &xhci_cd;
++        sc->iot = 0; sc->ioh = lo & ~0xfu; sc->sc_size = 0x10000;
++        xhci_bios_handoff((u_int8_t *)(unsigned long)sc->ioh);
++        bsd_printf("%s at pci", sc->sc_bus.bdev.dv_xname);
++        if (xhci_init(sc)) { bsd_printf("%s: init failed\n", sc->sc_bus.bdev.dv_xname); continue; }
++        struct usb_softc *u = &usb_sc[nxhci];
++        bsd_snprintf(u->sc_dev.dv_xname, sizeof u->sc_dev.dv_xname, "usb%d", nxhci);
++        u->sc_dev.dv_parent = &sc->sc_bus.bdev; u->sc_dev.dv_cfdata = &dummy_cf; u->sc_dev.dv_cd = 0;
++        static struct cfdriver usb_cd_local = { 0, "usb", DV_DULL };
++        u->sc_dev.dv_cd = &usb_cd_local;
++        nxhci++;
++        usb_ready = 1;
++        bsd_printf("%s at %s", u->sc_dev.dv_xname, sc->sc_bus.bdev.dv_xname);
++        usb_attach(&sc->sc_bus.bdev, &u->sc_dev, &sc->sc_bus);
++        xhci_config(sc);
++    }
++    if (!nxhci) { bsd_printf("bsdshim: no xhci controller found\n"); return; }
++    /* let the first explore finish: hubs, devices, drivers */
++    for (int i = 0; i < 300 && (config_pending || task_head || !TAILQ_EMPTY(&usb_explore_tasks) || !TAILQ_EMPTY(&usb_generic_tasks)); i++) {
++        usb_pump();
++        delay(5000);
++    }
++    bsd_printf("usb: boot enumeration done (pending=%d)\n", config_pending);
++}
++
++/* ---- small leftovers ------------------------------------------------------------------------------------- */
++struct rwlock usbpalock;
++int config_deactivate(struct device *d) { (void)d; return 0; }
++int bus_dmamap_load_raw(bus_dma_tag_t t, bus_dmamap_t m, bus_dma_segment_t *segs, int nsegs, bus_size_t size, int flags) {
++    (void)t; (void)flags;
++    if (nsegs > m->dm_maxsegs) return EINVAL;
++    for (int i = 0; i < nsegs; i++) m->dm_segs[i] = segs[i];
++    m->dm_nsegs = nsegs; m->dm_mapsize = size; return 0;
++}
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/bsd/usbinput.c k/kernel/shim/bsd/usbinput.c
+--- base/notux-kernel/kernel/shim/bsd/usbinput.c	1970-01-01 00:00:00.000000000 +0000
++++ k/kernel/shim/bsd/usbinput.c	2026-12-22 12:23:42.837481148 +0000
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: MIT
++ * usbinput.c: kernel side of the USB mouse bridge. Built with the normal kernel flags (no BSD headers),
++ * because input.h and bsdshim.h do not share types. usbglue.c calls these two functions. */
++#include "../../input.h"
++#ifdef USBIN_DEBUG
++extern void serwrite(const char *);
++static void serwrite_hex32(unsigned v){char b[11]="0x";for(int i=0;i<8;i++)b[2+i]="0123456789abcdef"[(v>>(28-4*i))&15];b[10]=0;serwrite(b);}
++#endif
++
++#define MAX_USB_MICE 2
++static struct input_dev mice[MAX_USB_MICE];
++static int nmice;
++
++static void copy(char *d, const char *s, int n)
++{
++    int i = 0;
++    for (; s[i] && i < n - 1; i++) d[i] = s[i];
++    d[i] = 0;
++}
++
++/* returns a handle >= 0, or -1 */
++int usbin_mouse_register(const char *name, const char *phys, unsigned vendor, unsigned product, int wheel)
++{
++    if (nmice >= MAX_USB_MICE) return -1;
++    struct input_dev *m = &mice[nmice];
++    copy(m->name, name, sizeof m->name);
++    copy(m->phys, phys, sizeof m->phys);
++    m->bustype = 0x03; /* BUS_USB */
++    m->vendor = (uint16_t)vendor; m->product = (uint16_t)product; m->version = 0x0110;
++    input_set_bit(m->evbit, EV_SYN); input_set_bit(m->evbit, EV_KEY); input_set_bit(m->evbit, EV_REL);
++    input_set_bit(m->keybit, BTN_LEFT); input_set_bit(m->keybit, BTN_RIGHT); input_set_bit(m->keybit, BTN_MIDDLE);
++    input_set_bit(m->relbit, REL_X); input_set_bit(m->relbit, REL_Y);
++    if (wheel) input_set_bit(m->relbit, REL_WHEEL);
++    if (input_register(m) < 0) return -1;
++    return nmice++;
++}
++
++/* btns: bit0 left, bit1 right, bit2 middle (evdev order). dy follows evdev: positive is down. */
++void usbin_mouse_report(int h, int dx, int dy, int dz, unsigned btns)
++{
++    if (h < 0 || h >= nmice) return;
++    struct input_dev *m = &mice[h];
++#ifdef USBIN_DEBUG
++    serwrite("USBMOUSE dx="); serwrite_hex32((unsigned)dx); serwrite(" dy="); serwrite_hex32((unsigned)dy); serwrite(" dz="); serwrite_hex32((unsigned)dz); serwrite(" b="); serwrite_hex32(btns); serwrite("\n");
++#endif
++    input_report_key(m, BTN_LEFT, btns & 1);
++    input_report_key(m, BTN_RIGHT, (btns >> 1) & 1);
++    input_report_key(m, BTN_MIDDLE, (btns >> 2) & 1);
++    if (dx) input_report_rel(m, REL_X, dx);
++    if (dy) input_report_rel(m, REL_Y, dy);
++    if (dz) input_report_rel(m, REL_WHEEL, dz);
++    input_sync(m);
++}
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/shim.c k/kernel/shim/shim.c
+--- base/notux-kernel/kernel/shim/shim.c	2026-12-22 17:10:20.734603852 +0000
++++ k/kernel/shim/shim.c	2026-12-22 12:19:40.545017530 +0000
+@@ -9,3 +9,8 @@
+     bsd_shim_init();
+ #endif
+ }
++#ifdef BSDUSB
++void bsd_attach_usb(void);
++/* after PS/2 input so those keep event0/event1 */
++void shim_late_init(void) { bsd_attach_usb(); }
++#endif
+diff -ruN '--exclude=.git' base/notux-kernel/kernel/shim/shim.mk k/kernel/shim/shim.mk
+--- base/notux-kernel/kernel/shim/shim.mk	2026-12-22 17:10:20.734655915 +0000
++++ k/kernel/shim/shim.mk	2026-12-22 12:23:34.666250342 +0000
+@@ -58,12 +58,15 @@
+ ifneq ($(filter nvme,$(BSD_DRIVERS)),)
+ CFLAGS += -DNVME
+ endif
++ifneq ($(filter usb,$(BSD_DRIVERS)),)
++CFLAGS += -DBSDUSB
++endif
+ BSD_CFLAGS = $(CFLAGS) -I$(SHIM_DIR)/bsd/include $(if $(OPENBSD_SRC),-I$(OPENBSD_SRC))
+-SHIM_OBJ += $(SHIM_B)/bsd/core.o $(foreach d,$(BSD_DRIVERS),$(SHIM_B)/bsd/drv/$(d).o $(SHIM_B)/bsd/glue/$(d).o)
++SHIM_OBJ += $(SHIM_B)/bsd/core.o $(foreach d,$(filter-out usb,$(BSD_DRIVERS)),$(SHIM_B)/bsd/drv/$(d).o $(SHIM_B)/bsd/glue/$(d).o)
+ 
+ $(SHIM_B)/bsd/core.o: $(SHIM_DIR)/bsd/core.c $(SHIM_DIR)/bsd/include/bsdshim.h $(BUILD)/.shimcfg
+ 	mkdir -p $(dir $@)
+-	$(CC) $(BSD_CFLAGS) '-DBSD_DRIVER_LIST=$(foreach d,$(BSD_DRIVERS),X($(d)))' -c $< -o $@
++	$(CC) $(BSD_CFLAGS) '-DBSD_DRIVER_LIST=$(foreach d,$(filter-out usb,$(BSD_DRIVERS)),X($(d)))' -c $< -o $@
+ 
+ define bsd_driver_rule
+ $(SHIM_B)/bsd/drv/$(1).o: $$(OPENBSD_SRC)/$$(bsd_src_$(1)) $(SHIM_DIR)/bsd/include/bsdshim.h $(BUILD)/.shimcfg
+@@ -73,7 +76,32 @@
+ 	mkdir -p $$(dir $$@)
+ 	$$(CC) $$(BSD_CFLAGS) $$(if $$(NVME_TEST),-DNVME_TEST=$$(NVME_TEST)) -c $$< -o $$@
+ endef
+-$(foreach d,$(BSD_DRIVERS),$(eval $(call bsd_driver_rule,$(d))))
++$(foreach d,$(filter-out usb,$(BSD_DRIVERS)),$(eval $(call bsd_driver_rule,$(d))))
++ifneq ($(filter usb,$(BSD_DRIVERS)),)
++# USB: xHCI + hub + HID mouse from OpenBSD, one glue file of our own. Needs -DUSBSHIM and the generated usbdevs.h.
++USB_GEN = $(SHIM_B)/bsd/usbgen
++USB_CFLAGS = $(BSD_CFLAGS) -DUSBSHIM -D_KERNEL -I$(USB_GEN) -include usbshim.h -Wno-address-of-packed-member -w
++USB_SRC = dev/usb/usbdi dev/usb/usbdi_util dev/usb/usb_subr dev/usb/usb_quirks dev/usb/usb_mem dev/usb/uhub \
++          dev/usb/xhci dev/usb/uhidev dev/usb/ums dev/hid/hid dev/hid/hidms
++USB_OBJ = $(patsubst %,$(SHIM_B)/bsd/usb/%.o,$(notdir $(USB_SRC))) $(SHIM_B)/bsd/usb/usbglue.o $(SHIM_B)/bsd/usbinput.o
++SHIM_OBJ += $(USB_OBJ)
++$(USB_GEN)/dev/usb/usbdevs.h: $(OPENBSD_SRC)/dev/usb/usbdevs
++	mkdir -p $(dir $@)
++	cd $(dir $@) && awk -f $(abspath $(OPENBSD_SRC))/dev/usb/devlist2h.awk $(abspath $(OPENBSD_SRC))/dev/usb/usbdevs
++$(USB_OBJ): $(USB_GEN)/dev/usb/usbdevs.h $(SHIM_DIR)/bsd/include/usbshim.h $(BUILD)/.shimcfg
++define usb_rule
++$(SHIM_B)/bsd/usb/$(notdir $(1)).o: $(OPENBSD_SRC)/$(1).c
++	mkdir -p $$(dir $$@)
++	$$(CC) $$(USB_CFLAGS) -c $$< -o $$@
++endef
++$(foreach f,$(USB_SRC),$(eval $(call usb_rule,$(f))))
++$(SHIM_B)/bsd/usb/usbglue.o: $(SHIM_DIR)/bsd/usbglue.c
++	mkdir -p $(dir $@)
++	$(CC) $(USB_CFLAGS) -c $< -o $@
++$(SHIM_B)/bsd/usbinput.o: $(SHIM_DIR)/bsd/usbinput.c
++	mkdir -p $(dir $@)
++	$(CC) $(CFLAGS) -c $< -o $@
++endif
+ endif
+ endif
+ 

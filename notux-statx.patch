@@ -1,0 +1,80 @@
+diff --git a/kernel/syscalls/dispatch.c b/kernel/syscalls/dispatch.c
+index 20af4f2..3256682 100644
+--- a/kernel/syscalls/dispatch.c
++++ b/kernel/syscalls/dispatch.c
+@@ -33,6 +33,7 @@ static const syscall_fn_t sys_call_table[NR_SYSCALLS] = {
+     [NR_fstat] = sys_fstat,
+     [NR_lstat] = sys_lstat,
+     [NR_newfstatat] = sys_newfstatat,
++    [332] = sys_statx,
+     [NR_access] = sys_access,
+     [NR_faccessat] = sys_faccessat,
+     [NR_getcwd] = sys_getcwd,
+diff --git a/kernel/syscalls/sys_fs.c b/kernel/syscalls/sys_fs.c
+index e761ccc..5b644cc 100644
+--- a/kernel/syscalls/sys_fs.c
++++ b/kernel/syscalls/sys_fs.c
+@@ -180,6 +180,51 @@ uint64_t sys_newfstatat(uint64_t *regs)
+     }
+     return stat_path(regs, dirfd, upath, ubuf, (flags & 0x100) != 0);
+ }
++/* statx(2): glibc 2.33+ and GLib call it directly. Built on top of newfstatat. */
++uint64_t sys_statx(uint64_t *regs)
++{
++    process_t *p = get_current_process();
++    uint64_t ubuf = regs[7];
++    uint64_t r2[24];
++    for (int i = 0; i < 24; i++)
++        r2[i] = regs[i];
++    r2[9] = regs[9];  /* dirfd (already normalized) */
++    r2[10] = regs[10]; /* path */
++    r2[11] = ubuf;    /* result lands in the caller's statx buffer first */
++    r2[5] = regs[11]; /* flags: AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW use the same bits */
++    sys_newfstatat(r2);
++    if ((int64_t)r2[14] < 0)
++        RET((int64_t)r2[14]);
++    struct kstat st;
++    if (copy_from_user(p, &st, ubuf, sizeof(st)) < 0)
++        RET(-EFAULT);
++    uint32_t sx[64];
++    for (int i = 0; i < 64; i++)
++        sx[i] = 0;
++    uint8_t *b = (uint8_t *)sx;
++#define PUT32(off, v) (*(uint32_t *)(b + (off)) = (uint32_t)(v))
++#define PUT16(off, v) (*(uint16_t *)(b + (off)) = (uint16_t)(v))
++#define PUT64(off, v) (*(uint64_t *)(b + (off)) = (uint64_t)(v))
++    PUT32(0, 0x7ff);               /* stx_mask: STATX_BASIC_STATS */
++    PUT32(4, st.st_blksize);
++    PUT32(16, st.st_nlink);
++    PUT32(20, st.st_uid);
++    PUT32(24, st.st_gid);
++    PUT16(28, st.st_mode);
++    PUT64(32, st.st_ino);
++    PUT64(40, st.st_size);
++    PUT64(48, st.st_blocks);
++    PUT64(64, st.at_s);  PUT32(72, st.at_ns);   /* atime */
++    PUT64(96, st.ct_s);  PUT32(104, st.ct_ns);  /* ctime */
++    PUT64(112, st.mt_s); PUT32(120, st.mt_ns);  /* mtime */
++    PUT32(128, (st.st_rdev >> 8) & 0xfff);
++    PUT32(132, (st.st_rdev & 0xff) | ((st.st_rdev >> 12) & 0xfff00));
++    PUT32(136, (st.st_dev >> 8) & 0xfff);
++    PUT32(140, st.st_dev & 0xff);
++    if (copy_to_user(p, ubuf, b, 256) < 0)
++        RET(-EFAULT);
++    RET(0);
++}
+ uint64_t sys_fstat(uint64_t *regs)
+ {
+     process_t *p = get_current_process();
+diff --git a/kernel/syscalls/syscalls.h b/kernel/syscalls/syscalls.h
+index 4b0728a..6854b77 100644
+--- a/kernel/syscalls/syscalls.h
++++ b/kernel/syscalls/syscalls.h
+@@ -31,6 +31,7 @@ uint64_t sys_stat(uint64_t *regs);
+ uint64_t sys_fstat(uint64_t *regs);
+ uint64_t sys_lstat(uint64_t *regs);
+ uint64_t sys_newfstatat(uint64_t *regs);
++uint64_t sys_statx(uint64_t *regs);
+ uint64_t sys_access(uint64_t *regs);
+ uint64_t sys_faccessat(uint64_t *regs);
+ uint64_t sys_getcwd(uint64_t *regs);

@@ -1,0 +1,33 @@
+diff --git a/kernel/Xjail/xv6/string.c b/kernel/Xjail/xv6/string.c
+index 94ced99..068d489 100644
+--- a/kernel/Xjail/xv6/string.c
++++ b/kernel/Xjail/xv6/string.c
+@@ -55,3 +55,28 @@ strncpy(char *s, const char *t, int n)
+     }
+     return os;
+ }
++
++/* Compilers emit calls to memcpy/memcmp for struct copies even with
++ * -ffreestanding; clang does it where gcc happens not to. */
++void *
++memcpy(void *dst, const void *src, uint n)
++{
++    unsigned char *d = (unsigned char *)dst;
++    const unsigned char *s = (const unsigned char *)src;
++    while (n-- > 0)
++        *d++ = *s++;
++    return dst;
++}
++int
++memcmp(const void *a, const void *b, uint n)
++{
++    const unsigned char *p = (const unsigned char *)a;
++    const unsigned char *q = (const unsigned char *)b;
++    while (n-- > 0) {
++        if (*p != *q)
++            return (int)*p - (int)*q;
++        p++;
++        q++;
++    }
++    return 0;
++}
