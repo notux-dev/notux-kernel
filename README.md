@@ -4,3 +4,4 @@ have xv6 code thanks:
 • Russ Cox
 • Frans Kaashoek
 • Robert Morris
+and yes I use AI
